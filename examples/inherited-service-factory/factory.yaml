@@ -1,0 +1,22 @@
+# Downstream app-team factory inheriting org base pack + mandatory org-slsa-provenance Gate.
+# Notice: no need to duplicate sandboxes, workflow steps, or org security gates.
+apiVersion: factory.oss/v1alpha1
+kind: Factory
+metadata:
+  name: billing-service-factory
+  labels:
+    service: billing
+
+config:
+  extends: ../cve-maintenance-pack/factory.yaml
+  workflow:
+    budget:
+      # Policy-safe merge keeps the stricter $2.00 cap from the base org pack
+      maxCostUsd: 25.00
+  publishers:
+    - name: github-pr
+      driver: github-pr
+      options:
+        dryRun: true
+        repo: factree-dev/billing-service
+        base: main

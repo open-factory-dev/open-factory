@@ -1,0 +1,46 @@
+apiVersion: factory.oss/v1alpha1
+kind: Factory
+metadata:
+  name: real-bugfix-factory
+  labels:
+    workflow: bugfix
+
+config:
+  sandboxes:
+    agent-box:
+      driver: local
+      egress: allowlist # allows coding agent CLI (claude/codex/gemini) to reach LLM API until v0.5 proxy
+      egressAllowlist:
+        - api.anthropic.com
+      image: oci://ghcr.io/factree-dev/sandboxes/node-22-claude:v0.1
+
+  workflow:
+    budget:
+      maxDuration: "10m"
+      maxCostUsd: 2.00
+    steps:
+      - id: implement
+        kind: work
+        sandbox: agent-box
+        worker: ../../plugins/worker-coding-agent/dist/bin.js
+        inputs: [task, repo]
+        outputs: [changes]
+
+      - id: grade-holdout
+        kind: verify
+        verifier: testcontainers
+        holdoutSuite: ./holdout
+        inputs: [repo, implement.changes]
+        onFailure:
+          loopTo: implement
+          maxIterations: 3
+
+  publishers:
+    - name: github-pr
+      driver: github-pr
+      requireGates:
+        - org-verified-patch
+      options:
+        dryRun: true
+        repo: factree-dev/sample-app
+        base: main

@@ -1,0 +1,69 @@
+import { execFile } from "node:child_process";
+import { cp, mkdtemp, rm, stat } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { promisify } from "node:util";
+import type { ArtifactRef } from "@factree/spec";
+import type { LocalArtifactRouter } from "./cas.js";
+
+const execFileAsync = promisify(execFile);
+
+async function isGitRepo(dirPath: string): Promise<boolean> {
+  try {
+    await stat(path.join(dirPath, ".git"));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Snapshots a local Git repository (or plain directory) into an immutable,
+ * offline-clonable `git bundle` stored in Content-Addressed Storage (CAS).
+ */
+export async function snapshotRepoToCas(
+  repoPath: string,
+  cas: LocalArtifactRouter,
+): Promise<ArtifactRef> {
+  const absRepo = path.resolve(repoPath);
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "factree-repo-snap-"));
+  const bundlePath = path.join(tmpDir, "repo.bundle");
+
+  try {
+    if (await isGitRepo(absRepo)) {
+      await execFileAsync("git", ["bundle", "create", bundlePath, "HEAD"], {
+        cwd: absRepo,
+      });
+    } else {
+      // Plain directory (no .git): copy into temp dir, create a deterministic single-commit git repo, and bundle it
+      const stagedDir = path.join(tmpDir, "staged");
+      await cp(absRepo, stagedDir, {
+        recursive: true,
+        filter: (src) => !src.includes("node_modules") && !src.includes(".factory"),
+      });
+      const gitEnv = {
+        ...process.env,
+        GIT_AUTHOR_NAME: "factree-snapshot",
+        GIT_AUTHOR_EMAIL: "snapshot@factree.local",
+        GIT_COMMITTER_NAME: "factree-snapshot",
+        GIT_COMMITTER_EMAIL: "snapshot@factree.local",
+        GIT_AUTHOR_DATE: "2026-01-01T00:00:00Z",
+        GIT_COMMITTER_DATE: "2026-01-01T00:00:00Z",
+      };
+      await execFileAsync("git", ["init", "-b", "main"], { cwd: stagedDir, env: gitEnv });
+      await execFileAsync("git", ["add", "-A"], { cwd: stagedDir, env: gitEnv });
+      await execFileAsync("git", ["commit", "-m", "factree base snapshot"], {
+        cwd: stagedDir,
+        env: gitEnv,
+      });
+      await execFileAsync("git", ["bundle", "create", bundlePath, "HEAD"], {
+        cwd: stagedDir,
+        env: gitEnv,
+      });
+    }
+
+    return await cas.putFile("repo.bundle", bundlePath, "application/vnd.git-bundle");
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true }).catch(() => undefined);
+  }
+}

@@ -1,0 +1,4 @@
+{
+  "command": ["node", "--test", ".holdout-tests/pricing.holdout.test.mjs"],
+  "copyTo": ".holdout-tests"
+}

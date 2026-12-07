@@ -1,0 +1,21 @@
+apiVersion: factory.oss/v1alpha1
+kind: Gate
+metadata:
+  name: org-verified-patch
+spec:
+  selector:
+    matchLabels:
+      workflow: bugfix
+    matchPublisher: github-pr
+  engine: builtin
+  requiredPredicates:
+    - https://slsa.dev/provenance/v1
+    - https://factory.oss/agent-trace/v1
+    - https://factory.oss/eval-summary/v1
+  rules:
+    - id: holdout-100-pass
+      field: ledger.summaries.eval.passRate
+      op: "=="
+      value: 1
+      message: "All out-of-band holdout tests must pass 100%"
+      onFail: DENY

@@ -1,0 +1,9 @@
+{
+  "id": "task-fix-pricing-bugs",
+  "type": "bugfix",
+  "title": "Fix order total calculation bugs in pricing.mjs",
+  "description": "Fix calculateOrderTotal in pricing.mjs so it: (1) multiplies each item's price by its quantity, (2) validates that couponPercent is between 0 and 100 inclusive (throwing a RangeError otherwise), and (3) rounds the final currency total to 2 decimal places.",
+  "payload": {
+    "targetFile": "pricing.mjs"
+  }
+}

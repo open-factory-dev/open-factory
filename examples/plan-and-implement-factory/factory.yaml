@@ -1,0 +1,60 @@
+# Plan -> Human Approval -> Implement -> Out-of-Band Holdout Verify
+# Uses the external `factree-coding-agent` CLI resolved via PATH (zero core magic).
+apiVersion: factory.oss/v1alpha1
+kind: Factory
+metadata:
+  name: plan-and-implement-factory
+  labels:
+    workflow: bugfix
+
+config:
+  sandboxes:
+    agent-box:
+      driver: local
+      egress: allowlist
+      egressAllowlist:
+        - api.anthropic.com
+      image: oci://ghcr.io/factree-dev/sandboxes/node-22-claude:v0.1
+
+  workflow:
+    budget:
+      maxDuration: "15m"
+      maxCostUsd: 3.00
+    steps:
+      - id: plan
+        kind: work
+        sandbox: agent-box
+        worker: factree-coding-agent
+        command: ["factree-coding-agent", "--mode", "plan"]
+        inputs: [task, repo]
+        outputs: [plan]
+
+      - id: approve-plan
+        kind: approve
+        worker: manual-approval
+        inputs: [plan.plan]
+        prompt: "Inspect plan.md and run 'factory resume <runId> --token <token> --approve' to start coding."
+
+      - id: implement
+        kind: work
+        sandbox: agent-box
+        worker: factree-coding-agent
+        inputs: [task, repo, plan.plan]
+        outputs: [changes]
+
+      - id: grade-holdout
+        kind: verify
+        verifier: testcontainers
+        holdoutSuite: ../real-bugfix-factory/holdout
+        inputs: [repo, implement.changes]
+        onFailure:
+          loopTo: implement
+          maxIterations: 3
+
+  publishers:
+    - name: github-pr
+      driver: github-pr
+      options:
+        dryRun: true
+        repo: factree-dev/sample-app
+        base: main

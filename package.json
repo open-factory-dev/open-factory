@@ -1,0 +1,24 @@
+{
+  "name": "factree",
+  "version": "0.1.0",
+  "private": true,
+  "description": "OSS Software Factory Framework — Control Plane, CLI, SDK, and SPI plugins",
+  "type": "module",
+  "workspaces": [
+    "packages/*",
+    "plugins/*"
+  ],
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "build": "tsc -b && chmod +x packages/cli/dist/bin.js plugins/worker-coding-agent/dist/bin.js",
+    "clean": "tsc -b --clean",
+    "test": "node --test packages/*/dist/**/*.test.js plugins/*/dist/**/*.test.js",
+    "factory": "node packages/cli/dist/bin.js"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "typescript": "^5.7.3"
+  }
+}

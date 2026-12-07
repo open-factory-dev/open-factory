@@ -1,0 +1,18 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "rootDir": "src",
+    "outDir": "dist"
+  },
+  "include": ["src"],
+  "references": [
+    { "path": "../spec" },
+    { "path": "../pack" },
+    { "path": "../core" },
+    { "path": "../../plugins/worker-oci" },
+    { "path": "../../plugins/sandbox-docker" },
+    { "path": "../../plugins/verifier-testcontainers" },
+    { "path": "../../plugins/gate-opa-wasm" },
+    { "path": "../../plugins/publisher-github-pr" }
+  ]
+}

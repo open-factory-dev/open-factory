@@ -1,0 +1,35 @@
+apiVersion: factory.oss/v1alpha1
+kind: Factory
+metadata:
+  name: docker-isolated-factory
+  labels:
+    compliance: slsa-l3
+
+config:
+  sandboxes:
+    hermetic-box:
+      driver: docker
+      egress: deny-all
+      image: oci://factree-docker-worker:local
+      cpuLimit: 1
+      memoryMb: 256
+
+  workflow:
+    budget:
+      maxDuration: "3m"
+    steps:
+      - id: build
+        kind: work
+        sandbox: hermetic-box
+        worker: oci://factree-docker-worker:local
+        inputs: [task]
+        outputs: [release]
+
+  publishers:
+    - name: github-pr
+      driver: github-pr
+      requireGates:
+        - slsa-l3-only
+      options:
+        dryRun: true
+        repo: factree-dev/docker-demo

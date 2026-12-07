@@ -1,0 +1,218 @@
+import { z } from "zod";
+
+export const API_VERSION = "factory.oss/v1alpha1" as const;
+
+export const DigestSchema = z
+  .string()
+  .regex(/^sha256:[a-f0-9]{64}$/, "Expected sha256:<64-hex> digest");
+export type Digest = z.infer<typeof DigestSchema>;
+
+export const DurationSchema = z
+  .string()
+  .regex(/^\d+(ms|s|m|h)$/, "Expected duration like 500ms, 30s, 15m, or 2h");
+export type Duration = z.infer<typeof DurationSchema>;
+
+export function parseDurationMs(duration: string): number {
+  const match = /^(\d+)(ms|s|m|h)$/.exec(duration);
+  if (!match) {
+    throw new Error(`Invalid duration format: "${duration}"`);
+  }
+  const value = Number(match[1]);
+  const unit = match[2];
+  switch (unit) {
+    case "ms":
+      return value;
+    case "s":
+      return value * 1000;
+    case "m":
+      return value * 60 * 1000;
+    case "h":
+      return value * 60 * 60 * 1000;
+    default:
+      throw new Error(`Unsupported duration unit: "${unit}"`);
+  }
+}
+
+export const ArtifactRefSchema = z.object({
+  name: z.string().min(1),
+  digest: DigestSchema,
+  mediaType: z.string().min(1).default("application/octet-stream"),
+  casUri: z.string().min(1),
+  sizeBytes: z.number().int().nonnegative().optional(),
+});
+export type ArtifactRef = z.infer<typeof ArtifactRefSchema>;
+
+export const SandboxConfigSchema = z.object({
+  driver: z.string().min(1).default("docker"),
+  image: z.string().min(1),
+  egress: z.enum(["deny-all", "allowlist"]).default("deny-all"),
+  egressAllowlist: z.array(z.string()).optional(),
+  env: z.record(z.string()).optional(),
+  workdir: z.string().optional(),
+  cpuLimit: z.number().positive().optional(),
+  memoryMb: z.number().int().positive().optional(),
+});
+export type SandboxConfig = z.infer<typeof SandboxConfigSchema>;
+
+export const BudgetConfigSchema = z.object({
+  maxDuration: DurationSchema.optional(),
+  maxCostUsd: z.number().positive().optional(),
+  maxIterations: z.number().int().positive().optional(),
+});
+export type BudgetConfig = z.infer<typeof BudgetConfigSchema>;
+
+export const FailureLoopSchema = z.object({
+  loopTo: z.string().min(1),
+  maxIterations: z.number().int().positive(),
+});
+export type FailureLoop = z.infer<typeof FailureLoopSchema>;
+
+export const WorkStepSchema = z.object({
+  id: z.string().min(1),
+  kind: z.literal("work"),
+  sandbox: z.string().min(1),
+  worker: z.string().min(1),
+  command: z.array(z.string()).optional(),
+  inputs: z.array(z.string()).default([]),
+  outputs: z.array(z.string()).default([]),
+  timeout: DurationSchema.optional(),
+});
+export type WorkStep = z.infer<typeof WorkStepSchema>;
+
+export const VerifyStepSchema = z.object({
+  id: z.string().min(1),
+  kind: z.literal("verify"),
+  verifier: z.string().min(1),
+  holdoutSuite: z.string().min(1),
+  inputs: z.array(z.string()).default([]),
+  outputs: z.array(z.string()).default([]),
+  onFailure: FailureLoopSchema.optional(),
+  timeout: DurationSchema.optional(),
+});
+export type VerifyStep = z.infer<typeof VerifyStepSchema>;
+
+export const ApproveStepSchema = z.object({
+  id: z.string().min(1),
+  kind: z.literal("approve"),
+  worker: z.string().min(1),
+  inputs: z.array(z.string()).default([]),
+  prompt: z.string().optional(),
+  timeout: DurationSchema.optional(),
+});
+export type ApproveStep = z.infer<typeof ApproveStepSchema>;
+
+export const WorkflowStepSchema = z.discriminatedUnion("kind", [
+  WorkStepSchema,
+  VerifyStepSchema,
+  ApproveStepSchema,
+]);
+export type WorkflowStep = z.infer<typeof WorkflowStepSchema>;
+
+export const WorkflowConfigSchema = z.object({
+  budget: BudgetConfigSchema.optional(),
+  steps: z.array(WorkflowStepSchema).default([]),
+});
+export type WorkflowConfig = z.infer<typeof WorkflowConfigSchema>;
+
+export const TriggerConfigSchema = z.object({
+  type: z.string().min(1),
+  match: z.record(z.unknown()).optional(),
+  mode: z.string().optional(),
+});
+export type TriggerConfig = z.infer<typeof TriggerConfigSchema>;
+
+export const PublisherConfigSchema = z.object({
+  name: z.string().min(1),
+  driver: z.string().min(1),
+  strategy: z.string().optional(),
+  requireGates: z.array(z.string()).default([]),
+  options: z.record(z.unknown()).optional(),
+});
+export type PublisherConfig = z.infer<typeof PublisherConfigSchema>;
+
+export const MetadataSchema = z.object({
+  name: z.string().min(1),
+  labels: z.record(z.string()).default({}),
+});
+export type Metadata = z.infer<typeof MetadataSchema>;
+
+export const FactoryManifestSchema = z.object({
+  apiVersion: z.literal(API_VERSION),
+  kind: z.literal("Factory"),
+  metadata: MetadataSchema,
+  config: z.object({
+    extends: z.string().optional(),
+    blueprint: z.string().optional(),
+    taskSchema: z.string().optional(),
+    sandboxes: z.record(SandboxConfigSchema).default({}),
+    workflow: WorkflowConfigSchema.default({ steps: [] }),
+    triggers: z.array(TriggerConfigSchema).default([]),
+    publishers: z.array(PublisherConfigSchema).default([]),
+  }),
+});
+export type FactoryManifest = z.infer<typeof FactoryManifestSchema>;
+
+export const GateSelectorSchema = z.object({
+  matchLabels: z.record(z.string()).optional(),
+  matchPublisher: z.string().optional(),
+});
+export type GateSelector = z.infer<typeof GateSelectorSchema>;
+
+export const GateRuleSchema = z.object({
+  id: z.string().min(1),
+  field: z.string().min(1),
+  op: z.enum(["==", "!=", ">=", ">", "<=", "<"]),
+  value: z.union([z.number(), z.string(), z.boolean()]),
+  message: z.string().min(1),
+  onFail: z.enum(["DENY", "ESCALATE_HUMAN"]).default("DENY"),
+});
+export type GateRule = z.infer<typeof GateRuleSchema>;
+
+export const GateManifestSchema = z.object({
+  apiVersion: z.literal(API_VERSION),
+  kind: z.literal("Gate"),
+  metadata: MetadataSchema,
+  spec: z.object({
+    selector: GateSelectorSchema.default({}),
+    engine: z.enum(["builtin", "opa-wasm", "cel"]).default("builtin"),
+    requiredPredicates: z.array(z.string()).default([]),
+    policy: z.string().optional(),
+    wasmPath: z.string().optional(),
+    rules: z.array(GateRuleSchema).default([]),
+  }),
+});
+export type GateManifest = z.infer<typeof GateManifestSchema>;
+
+export const TaskSchema = z.object({
+  id: z.string().min(1),
+  type: z.string().min(1).default("generic"),
+  title: z.string().min(1),
+  description: z.string().optional(),
+  payload: z.record(z.unknown()).default({}),
+  idempotencyKey: z.string().optional(),
+  createdAt: z.string().datetime().optional(),
+});
+export type Task = z.infer<typeof TaskSchema>;
+
+export const FactoryLockEntrySchema = z.object({
+  ref: z.string().min(1),
+  digest: DigestSchema,
+  mediaType: z.string().optional(),
+  resolvedAt: z.string().datetime(),
+});
+export type FactoryLockEntry = z.infer<typeof FactoryLockEntrySchema>;
+
+export const FactoryLockSchema = z.object({
+  version: z.literal(1),
+  factoryName: z.string().min(1),
+  entries: z.record(FactoryLockEntrySchema),
+});
+export type FactoryLock = z.infer<typeof FactoryLockSchema>;
+
+export const CanonicalIRSchema = z.object({
+  irVersion: z.literal("v1alpha1"),
+  factory: FactoryManifestSchema,
+  gates: z.array(GateManifestSchema).default([]),
+  pinnedDigests: z.record(DigestSchema).default({}),
+});
+export type CanonicalIR = z.infer<typeof CanonicalIRSchema>;

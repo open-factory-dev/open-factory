@@ -1,0 +1,16 @@
+{
+  "files": [],
+  "references": [
+    { "path": "packages/spec" },
+    { "path": "packages/pack" },
+    { "path": "packages/core" },
+    { "path": "packages/sdk" },
+    { "path": "plugins/worker-oci" },
+    { "path": "plugins/worker-coding-agent" },
+    { "path": "plugins/sandbox-docker" },
+    { "path": "plugins/verifier-testcontainers" },
+    { "path": "plugins/gate-opa-wasm" },
+    { "path": "plugins/publisher-github-pr" },
+    { "path": "packages/cli" }
+  ]
+}

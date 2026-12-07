@@ -1,0 +1,6 @@
+{
+  "id": "task-docker-slsa-l3",
+  "type": "release-build",
+  "title": "Build hermetic SLSA L3 release artifact in Docker",
+  "payload": {}
+}

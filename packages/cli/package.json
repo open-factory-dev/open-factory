@@ -1,0 +1,20 @@
+{
+  "name": "@factree/cli",
+  "version": "0.1.0",
+  "type": "module",
+  "bin": {
+    "factory": "./dist/bin.js"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "dependencies": {
+    "@factree/core": "0.1.0",
+    "@factree/gate-opa-wasm": "0.1.0",
+    "@factree/pack": "0.1.0",
+    "@factree/publisher-github-pr": "0.1.0",
+    "@factree/sandbox-docker": "0.1.0",
+    "@factree/spec": "0.1.0",
+    "@factree/verifier-testcontainers": "0.1.0",
+    "@factree/worker-oci": "0.1.0"
+  }
+}

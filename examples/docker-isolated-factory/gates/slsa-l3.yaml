@@ -1,0 +1,26 @@
+apiVersion: factory.oss/v1alpha1
+kind: Gate
+metadata:
+  name: slsa-l3-only
+spec:
+  selector:
+    matchLabels:
+      compliance: slsa-l3
+    matchPublisher: github-pr
+  engine: builtin
+  requiredPredicates:
+    - https://slsa.dev/provenance/v1
+    - https://factory.oss/vuln-summary/v1
+  rules:
+    - id: require-slsa-l3
+      field: ledger.slsaBuildLevel
+      op: ">="
+      value: 3
+      message: "Must run inside a deny-all egress Sandbox (SLSA Build Level 3)"
+      onFail: DENY
+    - id: zero-critical-vulns
+      field: ledger.summaries.sbom.criticalVulns
+      op: "=="
+      value: 0
+      message: "Zero critical vulnerabilities allowed"
+      onFail: DENY
