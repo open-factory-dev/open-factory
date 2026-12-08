@@ -11,7 +11,7 @@
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.7-3178c6.svg)](https://www.typescriptlang.org/)
 [![Status](https://img.shields.io/badge/status-v0.5%20alpha-blue.svg)](#roadmap)
 
-[⚡ Quickstart](#-quickstart) • [🧠 Mental Model](#-30-second-mental-model) • [🤖 Supported Agents](#-supported-coding-agents) • [🔌 Plugins](#-starter-plugins) • [🛠️ Write a Plugin](#-how-to-add-plugins) • [💻 CLI Reference](#-cli-reference) • [📖 Glossary](./GLOSSARY.md)
+[⚡ Quickstart](#-quickstart) • [🧠 Mental Model](#-30-second-mental-model) • [🎨 Example Workflows](#-example-workflows) • [🤖 Supported Agents](#-supported-coding-agents) • [🔌 Plugins](#-starter-plugins) • [🛠️ Write a Plugin](#-how-to-add-plugins) • [💻 CLI Reference](#-cli-reference) • [📖 Glossary](./GLOSSARY.md)
 
 <br />
 
@@ -42,16 +42,124 @@ Interactive local coding agents (like Claude Code + MCP) are great when you're s
 
 ```mermaid
 flowchart LR
-    T["Task<br/>(task.json / --prompt / --issue)"] --> WF["Control Plane<br/>WorkflowEngine + SQLite"]
-    WF --> SBX["Sandbox + Worker<br/>(Docker / Local + Agent / CLI)"]
-    SBX -->|"sha256 Artifact"| CAS["CAS & Ed25519 Ledger<br/>(SLSA + agent-trace)"]
-    CAS --> VER["Out-of-Band Verifier<br/>(Hidden Holdout Tests)"]
-    VER -.->|"Sanitized feedback<br/>(bounded retry)"| WF
-    CAS --> GATE["Gate Broker<br/>(OPA WASM / Builtin)"]
-    GATE -->|"ALLOW"| PUB["Publisher<br/>(gh PR + Signed Audit)"]
+    T["📥 Task<br/>task.json · --prompt · --issue"] --> WF["⚙️ Control Plane<br/>WorkflowEngine · SQLite · Hooks"]
+    WF --> SBX["📦 Sandbox + 🤖 Worker<br/>Docker · Firecracker · Agent"]
+    SBX -->|"sha256 Artifact"| CAS["🔐 CAS & Ledger<br/>Local/S3 · Ed25519 · Sigstore"]
+    CAS --> VER["🧪 Out-of-Band Verifier<br/>Hidden Holdout Suite"]
+    VER -.->|"🔁 Sanitized feedback<br/>bounded retry"| WF
+    CAS --> GATE["🛡️ Gate Broker<br/>OPA WASM · Builtin · RPC"]
+    GATE -->|"✅ ALLOW"| PUB["🚀 Publisher<br/>GitHub PR · Signed Audit"]
+
+    classDef input fill:#f1f5f9,stroke:#475569,color:#0f172a
+    classDef control fill:#eef2ff,stroke:#4f46e5,color:#1e1b4b
+    classDef exec fill:#ecfdf5,stroke:#059669,color:#064e3b
+    classDef verify fill:#fffbeb,stroke:#d97706,color:#78350f
+    classDef gate fill:#fef2f2,stroke:#dc2626,color:#7f1d1d
+    classDef pub fill:#f0f9ff,stroke:#0284c7,color:#0c4a6e
+
+    class T input
+    class WF,CAS control
+    class SBX exec
+    class VER verify
+    class GATE gate
+    class PUB pub
 ```
 
 See [GLOSSARY.md](./GLOSSARY.md) for plain-English definitions of every primitive and term.
+
+---
+
+## 🎨 Example Workflows
+
+Because every primitive is composable, the same Control Plane can assemble completely different factory topologies:
+
+### 1. 📄 Spec-Driven Feature Factory (Confluence → Slack Q&A → Plan → Code → PR)
+Fetches requirements, drafts a spec with clarifying questions, **pauses at zero compute** in Slack until a human replies (`--answer` / `--response`), then plans, implements, verifies out-of-band, and opens a PR:
+
+```mermaid
+flowchart LR
+    C["📄 Confluence<br/>Fetch Requirement"] --> S["🧠 Spec Worker<br/>Draft Spec & Questions"]
+    S --> A["💬 Slack Approval<br/>⏸️ Zero-Cost Pause<br/>+ Q&A Answers"]
+    A -->|"answers.json"| P["📋 Plan Worker<br/>Read-Only Mode"]
+    P -->|"plan.md"| I["🤖 Coding Agent<br/>Claude · Codex · Gemini"]
+    I -->|"changes.patch"| V["🧪 Holdout Verifier<br/>Hidden Test Suite"]
+    V -.->|"🔁 Fail: Sanitized<br/>Feedback (max 3)"| I
+    V -->|"✅ Pass"| G["🛡️ Policy Gate<br/>OPA WASM + Ledger"]
+    G -->|"✅ ALLOW"| PR["🚀 GitHub PR<br/>Diff + Signed Audit"]
+
+    classDef doc fill:#f1f5f9,stroke:#475569,color:#0f172a
+    classDef work fill:#ecfdf5,stroke:#059669,color:#064e3b
+    classDef human fill:#f5f3ff,stroke:#7c3aed,color:#2e1065
+    classDef verify fill:#fffbeb,stroke:#d97706,color:#78350f
+    classDef gate fill:#fef2f2,stroke:#dc2626,color:#7f1d1d
+    classDef pub fill:#f0f9ff,stroke:#0284c7,color:#0c4a6e
+
+    class C doc
+    class S,P,I work
+    class A human
+    class V verify
+    class G gate
+    class PR pub
+```
+
+### 2. 🔒 Hermetic CVE Patching Factory (Zero-Network Sandbox → SLSA L3 PR)
+Inherits org security policies via `extends:`, runs agents inside a `--network=none` Docker container or Firecracker microVM, scans for critical vulnerabilities, verifies against unseen holdouts, and enforces mandatory org gates:
+
+```mermaid
+flowchart LR
+    ALERT["🚨 CVE Alert<br/>Dependabot · Renovate"] --> PACK["📦 Org OCI Pack<br/>extends: + Cosign<br/>+ factory.lock"]
+    PACK --> PATCH["🔒 Hermetic Patch<br/>Docker / Firecracker<br/>egress: deny-all"]
+    PATCH --> SCAN["🔍 Build & SBOM<br/>vuln-summary.json"]
+    SCAN --> HOLDOUT["🧪 Holdout Verifier<br/>Unseen Regression Suite"]
+    HOLDOUT -.->|"🔁 Retry<br/>Bounded Loop"| PATCH
+    HOLDOUT --> LEDGER["🔐 Sigstore DSSE<br/>SLSA L3 Attestation"]
+    LEDGER --> GATE["🛡️ Org Security Gate<br/>0 Critical CVEs<br/>SLSA L3 Required"]
+    GATE -->|"✅ ALLOW"| PR["🚀 Verified PR<br/>+ Audit Receipt"]
+
+    classDef trigger fill:#fef2f2,stroke:#dc2626,color:#7f1d1d
+    classDef pack fill:#eef2ff,stroke:#4f46e5,color:#1e1b4b
+    classDef sec fill:#ecfdf5,stroke:#059669,color:#064e3b
+    classDef verify fill:#fffbeb,stroke:#d97706,color:#78350f
+    classDef pub fill:#f0f9ff,stroke:#0284c7,color:#0c4a6e
+
+    class ALERT,GATE trigger
+    class PACK,LEDGER pack
+    class PATCH,SCAN sec
+    class HOLDOUT verify
+    class PR pub
+```
+
+### 3. 💰 Hardened Bugfix Factory (LLM Proxy Spend Cap + Lifecycle Hooks)
+Keeps **zero raw API keys inside the Sandbox** via the Control Plane LLM Proxy (hard HTTP `429` kill switch on `maxCostUsd`) and fires `config.hooks:` commands and webhooks around every lifecycle transition:
+
+```mermaid
+flowchart LR
+    ISS["🐛 GitHub Issue<br/>factory run --issue 42"] --> H1["🪝 beforeStep Hook<br/>Pre-Flight Policy Check"]
+    H1 --> AGENT["🤖 Coding Agent<br/>Dummy Proxy Token Only"]
+    AGENT -->|"LLM Requests"| PROXY["💰 Control-Plane Proxy<br/>Injects Keys Out-of-Band<br/>Hard $USD Circuit Breaker"]
+    PROXY -.->|"🛑 429 Hard Cap"| AGENT
+    AGENT -->|"changes.patch"| VER["🧪 Out-of-Band Verifier<br/>Isolated Git Clone"]
+    VER --> GATE["🛡️ Gate Broker<br/>Builtin · OPA · JSON-RPC"]
+    GATE -.->|"❌ DENY"| H2["🪝 onGateDeny Hook<br/>PagerDuty · Slack Alert"]
+    GATE -->|"✅ ALLOW"| PUB["🚀 GitHub PR<br/>Temp-Clone Push"]
+    PUB --> H3["🪝 afterRun Hook<br/>Audit Webhook"]
+
+    classDef input fill:#f1f5f9,stroke:#475569,color:#0f172a
+    classDef hook fill:#fdf4ff,stroke:#a21caf,color:#4a044e
+    classDef work fill:#ecfdf5,stroke:#059669,color:#064e3b
+    classDef proxy fill:#eef2ff,stroke:#4f46e5,color:#1e1b4b
+    classDef verify fill:#fffbeb,stroke:#d97706,color:#78350f
+    classDef gate fill:#fef2f2,stroke:#dc2626,color:#7f1d1d
+    classDef pub fill:#f0f9ff,stroke:#0284c7,color:#0c4a6e
+
+    class ISS input
+    class H1,H2,H3 hook
+    class AGENT work
+    class PROXY proxy
+    class VER verify
+    class GATE gate
+    class PUB pub
+```
 
 ---
 
