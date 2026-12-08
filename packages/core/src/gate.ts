@@ -7,7 +7,7 @@ import {
   type GateRule,
   type LedgerSummaryView,
   type PolicyViolation,
-} from "@factree/spec";
+} from "@open-factory/spec";
 
 function resolvePath(root: Record<string, unknown>, dotPath: string): unknown {
   const parts = dotPath.split(".");

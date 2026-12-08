@@ -4,17 +4,17 @@ import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { WorkflowEngine } from "@factree/core";
-import { compileToCanonicalIR, loadFactoryFile, loadGatesFromDir, loadTaskFile } from "@factree/pack";
-import { GithubPrPublisherDriver } from "@factree/publisher-github-pr";
-import { LocalProcessSandboxDriver } from "@factree/sandbox-docker";
-import { TestcontainersVerifierDriver } from "@factree/verifier-testcontainers";
+import { WorkflowEngine } from "@open-factory/core";
+import { compileToCanonicalIR, loadFactoryFile, loadGatesFromDir, loadTaskFile } from "@open-factory/pack";
+import { GithubPrPublisherDriver } from "@open-factory/publisher-github-pr";
+import { LocalProcessSandboxDriver } from "@open-factory/sandbox-docker";
+import { TestcontainersVerifierDriver } from "@open-factory/verifier-testcontainers";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "../../..");
 
 test("Real Git repo + coding-agent worker + out-of-band node --test holdout repair loop", async () => {
-  const stateDir = await mkdtemp(path.join(os.tmpdir(), "factree-real-git-e2e-"));
+  const stateDir = await mkdtemp(path.join(os.tmpdir(), "open-factory-real-git-e2e-"));
   const helperScript = path.join(stateDir, "agent-sim.mjs");
 
   // Deterministic agent script invoked via FACTORY_AGENT=command:

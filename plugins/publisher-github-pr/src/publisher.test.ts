@@ -11,7 +11,7 @@ const execFileAsync = promisify(execFile);
 
 test("buildGhPrCreateArgs builds a clean gh pr create invocation", () => {
   const args = buildGhPrCreateArgs({
-    repo: "factree-dev/payments-service",
+    repo: "open-factory-dev/payments-service",
     base: "main",
     head: "factory/run_123",
     title: "[factory] Fix CVE-2026-1042",
@@ -22,7 +22,7 @@ test("buildGhPrCreateArgs builds a clean gh pr create invocation", () => {
     "pr",
     "create",
     "--repo",
-    "factree-dev/payments-service",
+    "open-factory-dev/payments-service",
     "--base",
     "main",
     "--head",
@@ -35,7 +35,7 @@ test("buildGhPrCreateArgs builds a clean gh pr create invocation", () => {
 });
 
 test("applyPatchAndPushInTempClone pushes branch to origin without touching dirty local working tree", async () => {
-  const tmp = await mkdtemp(path.join(os.tmpdir(), "factree-worktree-test-"));
+  const tmp = await mkdtemp(path.join(os.tmpdir(), "open-factory-worktree-test-"));
   const bareOrigin = path.join(tmp, "origin.git");
   const localRepo = path.join(tmp, "work-repo");
   const patchFile = path.join(tmp, "changes.patch");

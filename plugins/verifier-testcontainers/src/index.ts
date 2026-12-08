@@ -12,7 +12,7 @@ import {
   type VerifierDriver,
   type VerifierHandle,
   type VerifyRequest,
-} from "@factree/spec";
+} from "@open-factory/spec";
 
 const execFileAsync = promisify(execFile);
 const MAX_FEEDBACK_CHARS = 1200;
@@ -32,7 +32,7 @@ export function sanitizeHoldoutFeedback(raw: string, holdoutPath: string): strin
   const escaped = holdoutPath.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const redacted = raw
     .replace(new RegExp(escaped, "g"), "<holdout-suite>")
-    .replace(/\/[^\s:]+\/(holdout|secret|grading|factree-verifier)[^\s:]*/gi, "<redacted-path>")
+    .replace(/\/[^\s:]+\/(holdout|secret|grading|open-factory-verifier)[^\s:]*/gi, "<redacted-path>")
     .trim();
 
   if (redacted.length <= MAX_FEEDBACK_CHARS) {
@@ -124,7 +124,7 @@ export class TestcontainersVerifierDriver implements VerifierDriver {
 
   async provision(req: ProvisionVerifierRequest): Promise<VerifierHandle> {
     const id = `ver-${req.stepId}-${req.iteration}-${randomUUID().slice(0, 6)}`;
-    const workDir = path.join(os.tmpdir(), "factree-verifier", id);
+    const workDir = path.join(os.tmpdir(), "open-factory-verifier", id);
     await mkdir(workDir, { recursive: true });
     return {
       id,

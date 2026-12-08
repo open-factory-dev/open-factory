@@ -11,8 +11,8 @@ import {
   type SandboxExecRequest,
   type SandboxExecResult,
   type SandboxHandle,
-} from "@factree/spec";
-import { normalizeOciImageRef, OCI_CONTRACT_PATHS } from "@factree/worker-oci";
+} from "@open-factory/spec";
+import { normalizeOciImageRef, OCI_CONTRACT_PATHS } from "@open-factory/worker-oci";
 
 function runProcess(params: {
   cmd: string;
@@ -185,7 +185,7 @@ export class DockerSandboxDriver implements SandboxDriver {
 
   async create(req: CreateSandboxRequest): Promise<SandboxHandle> {
     const id = `sbx-docker-${req.runId}-${req.stepId}-${req.iteration}-${randomUUID().slice(0, 6)}`;
-    const workDir = path.join(os.tmpdir(), "factree-docker", id);
+    const workDir = path.join(os.tmpdir(), "open-factory-docker", id);
     await mkdir(workDir, { recursive: true });
     this.configs.set(id, req.config);
 
@@ -266,7 +266,7 @@ export class LocalProcessSandboxDriver implements SandboxDriver {
 
   async create(req: CreateSandboxRequest): Promise<SandboxHandle> {
     const id = `sbx-local-${req.stepId}-${req.iteration}-${randomUUID().slice(0, 6)}`;
-    const workDir = path.join(os.tmpdir(), "factree-local", id);
+    const workDir = path.join(os.tmpdir(), "open-factory-local", id);
     await mkdir(workDir, { recursive: true });
     this.configs.set(id, req.config);
     return {
@@ -305,7 +305,7 @@ export class LocalProcessSandboxDriver implements SandboxDriver {
         args = [];
       }
     } else {
-      // Bare executable name on PATH (e.g. "factree-coding-agent" or any custom CLI)
+      // Bare executable name on PATH (e.g. "open-factory-coding-agent" or any custom CLI)
       cmd = req.workerRef;
       args = [];
     }

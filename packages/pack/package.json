@@ -1,5 +1,5 @@
 {
-  "name": "@factree/pack",
+  "name": "@open-factory/pack",
   "version": "0.1.0",
   "type": "module",
   "main": "./dist/index.js",
@@ -11,7 +11,7 @@
     }
   },
   "dependencies": {
-    "@factree/spec": "0.1.0",
+    "@open-factory/spec": "0.1.0",
     "yaml": "^2.7.0"
   }
 }

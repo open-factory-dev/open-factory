@@ -1,5 +1,5 @@
 # Plan -> Human Approval -> Implement -> Out-of-Band Holdout Verify
-# Uses the external `factree-coding-agent` CLI resolved via PATH (zero core magic).
+# Uses the external `open-factory-coding-agent` CLI resolved via PATH (zero core magic).
 apiVersion: factory.oss/v1alpha1
 kind: Factory
 metadata:
@@ -14,7 +14,7 @@ config:
       egress: allowlist
       egressAllowlist:
         - api.anthropic.com
-      image: oci://ghcr.io/factree-dev/sandboxes/node-22-claude:v0.1
+      image: oci://ghcr.io/open-factory-dev/sandboxes/node-22-claude:v0.1
 
   workflow:
     budget:
@@ -24,8 +24,8 @@ config:
       - id: plan
         kind: work
         sandbox: agent-box
-        worker: factree-coding-agent
-        command: ["factree-coding-agent", "--mode", "plan"]
+        worker: open-factory-coding-agent
+        command: ["open-factory-coding-agent", "--mode", "plan"]
         inputs: [task, repo]
         outputs: [plan]
 
@@ -38,7 +38,7 @@ config:
       - id: implement
         kind: work
         sandbox: agent-box
-        worker: factree-coding-agent
+        worker: open-factory-coding-agent
         inputs: [task, repo, plan.plan]
         outputs: [changes]
 
@@ -56,5 +56,5 @@ config:
       driver: github-pr
       options:
         dryRun: true
-        repo: factree-dev/sample-app
+        repo: open-factory-dev/sample-app
         base: main

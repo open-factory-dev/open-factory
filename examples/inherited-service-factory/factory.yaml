@@ -18,5 +18,5 @@ config:
       driver: github-pr
       options:
         dryRun: true
-        repo: factree-dev/billing-service
+        repo: open-factory-dev/billing-service
         base: main

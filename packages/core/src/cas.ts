@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { mkdir, readFile, writeFile, copyFile, stat } from "node:fs/promises";
 import path from "node:path";
-import type { ArtifactRef, Digest } from "@factree/spec";
+import type { ArtifactRef, Digest } from "@open-factory/spec";
 
 export function sha256Buffer(data: Buffer): Digest {
   return `sha256:${createHash("sha256").update(data).digest("hex")}` as Digest;

@@ -4,14 +4,14 @@ import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { ControlPlaneStore } from "@factree/core";
+import { ControlPlaneStore } from "@open-factory/core";
 import { runCli } from "./index.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "../../..");
 
 test("CLI --prompt + plan mode -> approve-plan -> implement (with plan.md) + Verifier setupCommand", async () => {
-  const dir = await mkdtemp(path.join(os.tmpdir(), "factree-plan-e2e-"));
+  const dir = await mkdtemp(path.join(os.tmpdir(), "open-factory-plan-e2e-"));
   const stateDir = path.join(dir, ".factory");
   const holdoutDir = path.join(dir, "holdout");
   const agentScript = path.join(dir, "agent-plan-and-code.mjs");
@@ -86,8 +86,8 @@ config:
       - id: plan
         kind: work
         sandbox: agent-box
-        worker: factree-coding-agent
-        command: ["factree-coding-agent", "--mode", "plan"]
+        worker: open-factory-coding-agent
+        command: ["open-factory-coding-agent", "--mode", "plan"]
         inputs: [task, repo]
         outputs: [plan]
       - id: approve-plan
@@ -98,7 +98,7 @@ config:
       - id: implement
         kind: work
         sandbox: agent-box
-        worker: factree-coding-agent
+        worker: open-factory-coding-agent
         inputs: [task, repo, plan.plan]
         outputs: [changes]
       - id: grade-holdout

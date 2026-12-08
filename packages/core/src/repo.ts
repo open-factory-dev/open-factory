@@ -3,7 +3,7 @@ import { cp, mkdtemp, rm, stat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
-import type { ArtifactRef } from "@factree/spec";
+import type { ArtifactRef } from "@open-factory/spec";
 import type { LocalArtifactRouter } from "./cas.js";
 
 const execFileAsync = promisify(execFile);
@@ -26,7 +26,7 @@ export async function snapshotRepoToCas(
   cas: LocalArtifactRouter,
 ): Promise<ArtifactRef> {
   const absRepo = path.resolve(repoPath);
-  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "factree-repo-snap-"));
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "open-factory-repo-snap-"));
   const bundlePath = path.join(tmpDir, "repo.bundle");
 
   try {
@@ -43,16 +43,16 @@ export async function snapshotRepoToCas(
       });
       const gitEnv = {
         ...process.env,
-        GIT_AUTHOR_NAME: "factree-snapshot",
-        GIT_AUTHOR_EMAIL: "snapshot@factree.local",
-        GIT_COMMITTER_NAME: "factree-snapshot",
-        GIT_COMMITTER_EMAIL: "snapshot@factree.local",
+        GIT_AUTHOR_NAME: "open-factory-snapshot",
+        GIT_AUTHOR_EMAIL: "snapshot@open-factory.local",
+        GIT_COMMITTER_NAME: "open-factory-snapshot",
+        GIT_COMMITTER_EMAIL: "snapshot@open-factory.local",
         GIT_AUTHOR_DATE: "2026-01-01T00:00:00Z",
         GIT_COMMITTER_DATE: "2026-01-01T00:00:00Z",
       };
       await execFileAsync("git", ["init", "-b", "main"], { cwd: stagedDir, env: gitEnv });
       await execFileAsync("git", ["add", "-A"], { cwd: stagedDir, env: gitEnv });
-      await execFileAsync("git", ["commit", "-m", "factree base snapshot"], {
+      await execFileAsync("git", ["commit", "-m", "open-factory base snapshot"], {
         cwd: stagedDir,
         env: gitEnv,
       });

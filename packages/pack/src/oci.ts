@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
-import type { Digest } from "@factree/spec";
+import type { Digest } from "@open-factory/spec";
 
 export const OCI_MEDIA_TYPES = {
   IMAGE_MANIFEST: "application/vnd.oci.image.manifest.v1+json",

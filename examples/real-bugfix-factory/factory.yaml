@@ -12,7 +12,7 @@ config:
       egress: allowlist # allows coding agent CLI (claude/codex/gemini) to reach LLM API until v0.5 proxy
       egressAllowlist:
         - api.anthropic.com
-      image: oci://ghcr.io/factree-dev/sandboxes/node-22-claude:v0.1
+      image: oci://ghcr.io/open-factory-dev/sandboxes/node-22-claude:v0.1
 
   workflow:
     budget:
@@ -42,5 +42,5 @@ config:
         - org-verified-patch
       options:
         dryRun: true
-        repo: factree-dev/sample-app
+        repo: open-factory-dev/sample-app
         base: main

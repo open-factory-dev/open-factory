@@ -9,7 +9,7 @@ import {
   type SandboxDriver,
   type Task,
   type WorkerDriver,
-} from "@factree/spec";
+} from "@open-factory/spec";
 
 const execFileAsync = promisify(execFile);
 import {
@@ -20,8 +20,8 @@ import {
   WorkflowEngine,
   type ControlPlanePlugins,
   type EngineEvent,
-} from "@factree/core";
-import { OpaWasmGateEvaluator } from "@factree/gate-opa-wasm";
+} from "@open-factory/core";
+import { OpaWasmGateEvaluator } from "@open-factory/gate-opa-wasm";
 import {
   buildOciPackFromFile,
   compileToCanonicalIR,
@@ -35,10 +35,10 @@ import {
   verifyLockfile,
   writeLockfile,
   writeOciPackLayout,
-} from "@factree/pack";
-import { GithubPrPublisherDriver } from "@factree/publisher-github-pr";
-import { DockerSandboxDriver, LocalProcessSandboxDriver } from "@factree/sandbox-docker";
-import { TestcontainersVerifierDriver } from "@factree/verifier-testcontainers";
+} from "@open-factory/pack";
+import { GithubPrPublisherDriver } from "@open-factory/publisher-github-pr";
+import { DockerSandboxDriver, LocalProcessSandboxDriver } from "@open-factory/sandbox-docker";
+import { TestcontainersVerifierDriver } from "@open-factory/verifier-testcontainers";
 
 interface ParsedArgs {
   command: string;
@@ -134,7 +134,7 @@ function printEvent(ev: EngineEvent): void {
 }
 
 function printUsage(): void {
-  console.log(`factree (v0.1) — OSS Software Factory Framework CLI
+  console.log(`open-factory (v0.1) — OSS Software Factory Framework CLI
 
 Usage:
   factory validate -f <factory.yaml> [--gates <dir>]

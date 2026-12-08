@@ -10,7 +10,7 @@ import type {
   SignedAttestation,
   Task,
   UsageMetrics,
-} from "@factree/spec";
+} from "@open-factory/spec";
 
 export type RunStatus =
   | "PENDING"

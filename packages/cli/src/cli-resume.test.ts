@@ -3,11 +3,11 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
-import { ControlPlaneStore } from "@factree/core";
+import { ControlPlaneStore } from "@open-factory/core";
 import { runCli } from "./index.js";
 
 test("CLI factory run pauses at manual-approval step and factory resume completes publication", async () => {
-  const dir = await mkdtemp(path.join(os.tmpdir(), "factree-cli-resume-"));
+  const dir = await mkdtemp(path.join(os.tmpdir(), "open-factory-cli-resume-"));
   const stateDir = path.join(dir, ".factory");
 
   try {

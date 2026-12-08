@@ -4,7 +4,7 @@ import {
   type FactoryManifest,
   type GateManifest,
   type PublisherConfig,
-} from "@factree/spec";
+} from "@open-factory/spec";
 
 function mergeBudgets(base?: BudgetConfig, override?: BudgetConfig): BudgetConfig | undefined {
   if (!base && !override) return undefined;

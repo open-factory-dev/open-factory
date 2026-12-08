@@ -9,7 +9,7 @@ import {
   type PublisherDriver,
   type PublishRequest,
   type PublishResult,
-} from "@factree/spec";
+} from "@open-factory/spec";
 
 const execFileAsync = promisify(execFile);
 
@@ -125,7 +125,7 @@ export async function applyPatchAndPushInTempClone(params: {
     throw new Error(`Repository "${params.localRepoPath}" has no "origin" remote configured`);
   }
 
-  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "factree-pr-push-"));
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "open-factory-pr-push-"));
   const cloneDir = path.join(tmpDir, "repo");
   try {
     // Clone locally into an isolated temp directory so the user's working tree is never touched
@@ -207,7 +207,7 @@ export class GithubPrPublisherDriver implements PublisherDriver {
       const title = `[factory] ${req.task.title}`;
 
       if (useGh) {
-        const tmpDir = await mkdtemp(path.join(os.tmpdir(), "factree-gh-pr-"));
+        const tmpDir = await mkdtemp(path.join(os.tmpdir(), "open-factory-gh-pr-"));
         const bodyFile = path.join(tmpDir, "pr-body.md");
         try {
           await writeFile(bodyFile, body, "utf8");

@@ -22,7 +22,7 @@ import {
   type SignedAttestation,
   type SlsaProvenancePredicate,
   type VulnSummaryPredicate,
-} from "@factree/spec";
+} from "@open-factory/spec";
 
 function canonicalize(value: unknown): string {
   if (value === null || typeof value !== "object") {

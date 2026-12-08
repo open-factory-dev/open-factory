@@ -14,7 +14,7 @@ import {
   type Task,
   type VerifierDriver,
   type WorkerDriver,
-} from "@factree/spec";
+} from "@open-factory/spec";
 import {
   GateBroker,
   LedgerSigner,
@@ -23,7 +23,7 @@ import {
 } from "./index.js";
 
 test("LocalArtifactRouter detects CAS tampering via sha256 verification", async () => {
-  const dir = await mkdtemp(path.join(os.tmpdir(), "factree-cas-test-"));
+  const dir = await mkdtemp(path.join(os.tmpdir(), "open-factory-cas-test-"));
   try {
     const cas = new LocalArtifactRouter(dir);
     const ref = await cas.put("patch.json", '{"ok":true}', "application/json");
@@ -117,7 +117,7 @@ test("LedgerSigner + GateBroker fail closed on tampered attestation signatures",
 });
 
 test("WorkflowEngine runs bounded repair loop, gates, publishes, and supports mid-workflow replay & human pause/resume", async () => {
-  const stateDir = await mkdtemp(path.join(os.tmpdir(), "factree-engine-test-"));
+  const stateDir = await mkdtemp(path.join(os.tmpdir(), "open-factory-engine-test-"));
   let implementRuns = 0;
   let verifyRuns = 0;
   let publishedCount = 0;

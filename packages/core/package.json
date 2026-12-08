@@ -1,5 +1,5 @@
 {
-  "name": "@factree/core",
+  "name": "@open-factory/core",
   "version": "0.1.0",
   "type": "module",
   "main": "./dist/index.js",
@@ -11,6 +11,6 @@
     }
   },
   "dependencies": {
-    "@factree/spec": "0.1.0"
+    "@open-factory/spec": "0.1.0"
   }
 }

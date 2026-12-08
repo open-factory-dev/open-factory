@@ -1,5 +1,5 @@
 {
-  "name": "@factree/sandbox-docker",
+  "name": "@open-factory/sandbox-docker",
   "version": "0.1.0",
   "type": "module",
   "main": "./dist/index.js",
@@ -11,7 +11,7 @@
     }
   },
   "dependencies": {
-    "@factree/spec": "0.1.0",
-    "@factree/worker-oci": "0.1.0"
+    "@open-factory/spec": "0.1.0",
+    "@open-factory/worker-oci": "0.1.0"
   }
 }

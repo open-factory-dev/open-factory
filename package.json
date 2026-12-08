@@ -1,5 +1,5 @@
 {
-  "name": "factree",
+  "name": "open-factory",
   "version": "0.1.0",
   "private": true,
   "description": "OSS Software Factory Framework — Control Plane, CLI, SDK, and SPI plugins",
@@ -12,7 +12,7 @@
     "node": ">=22.0.0"
   },
   "scripts": {
-    "build": "tsc -b && chmod +x packages/cli/dist/bin.js plugins/worker-coding-agent/dist/bin.js",
+    "build": "tsc -b && chmod +x packages/cli/dist/bin.js plugins/worker-coding-agent/dist/bin.js && mkdir -p node_modules/.bin && ln -sf ../@open-factory/worker-coding-agent/dist/bin.js node_modules/.bin/open-factory-coding-agent && ln -sf ../@open-factory/cli/dist/bin.js node_modules/.bin/factory",
     "clean": "tsc -b --clean",
     "test": "node --test packages/*/dist/**/*.test.js plugins/*/dist/**/*.test.js",
     "factory": "node packages/cli/dist/bin.js"

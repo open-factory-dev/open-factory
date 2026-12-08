@@ -70,7 +70,7 @@ test("DockerSandboxDriver runs an isolated --network=none container when Docker 
     return;
   }
 
-  const tmp = await mkdtemp(path.join(os.tmpdir(), "factree-docker-live-"));
+  const tmp = await mkdtemp(path.join(os.tmpdir(), "open-factory-docker-live-"));
   const inDir = path.join(tmp, "in");
   const outDir = path.join(tmp, "out");
   await (await import("node:fs/promises")).mkdir(inDir, { recursive: true });

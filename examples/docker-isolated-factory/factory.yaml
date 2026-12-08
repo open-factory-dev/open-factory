@@ -10,7 +10,7 @@ config:
     hermetic-box:
       driver: docker
       egress: deny-all
-      image: oci://factree-docker-worker:local
+      image: oci://open-factory-docker-worker:local
       cpuLimit: 1
       memoryMb: 256
 
@@ -21,7 +21,7 @@ config:
       - id: build
         kind: work
         sandbox: hermetic-box
-        worker: oci://factree-docker-worker:local
+        worker: oci://open-factory-docker-worker:local
         inputs: [task]
         outputs: [release]
 
@@ -32,4 +32,4 @@ config:
         - slsa-l3-only
       options:
         dryRun: true
-        repo: factree-dev/docker-demo
+        repo: open-factory-dev/docker-demo

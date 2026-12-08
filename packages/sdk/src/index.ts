@@ -13,7 +13,7 @@ import {
   type VerifyStep,
   type WorkflowStep,
   type WorkStep,
-} from "@factree/spec";
+} from "@open-factory/spec";
 
 export interface DefineFactoryInput {
   name: string;

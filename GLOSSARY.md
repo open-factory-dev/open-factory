@@ -1,6 +1,6 @@
 # Glossary — OSS Software Factory Framework
 
-Plain-English definitions for all primitives, architectural concepts, security standards, and shorthand used in [oss_software_factory_framework_architecture.md](./oss_software_factory_framework_architecture.md).
+Plain-English definitions for all primitives, architectural concepts, security standards, and shorthand used in [Open Factory](./README.md).
 
 ---
 

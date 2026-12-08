@@ -1,9 +1,9 @@
 {
-  "name": "@factree/worker-coding-agent",
+  "name": "@open-factory/worker-coding-agent",
   "version": "0.1.0",
   "type": "module",
   "bin": {
-    "factree-coding-agent": "./dist/bin.js"
+    "open-factory-coding-agent": "./dist/bin.js"
   },
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
@@ -14,6 +14,6 @@
     }
   },
   "dependencies": {
-    "@factree/spec": "0.1.0"
+    "@open-factory/spec": "0.1.0"
   }
 }

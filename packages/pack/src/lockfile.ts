@@ -10,7 +10,7 @@ import {
   type FactoryLockEntry,
   type FactoryManifest,
   type GateManifest,
-} from "@factree/spec";
+} from "@open-factory/spec";
 
 const INLINE_DIGEST_RE = /@(sha256:[a-f0-9]{64})$/;
 

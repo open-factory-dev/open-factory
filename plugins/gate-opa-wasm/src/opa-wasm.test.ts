@@ -3,7 +3,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
-import { API_VERSION, type GateManifest, type LedgerSummaryView } from "@factree/spec";
+import { API_VERSION, type GateManifest, type LedgerSummaryView } from "@open-factory/spec";
 import { interpretOpaResult, OpaWasmGateEvaluator } from "./index.js";
 
 const SAMPLE_LEDGER: LedgerSummaryView = {
@@ -51,7 +51,7 @@ test("interpretOpaResult handles boolean, structured allow/deny/escalate, and fa
 });
 
 test("OpaWasmGateEvaluator loads wasmPath, caches policy, evaluates Ledger metadata, and fails closed if missing", async () => {
-  const dir = await mkdtemp(path.join(os.tmpdir(), "factree-opa-test-"));
+  const dir = await mkdtemp(path.join(os.tmpdir(), "open-factory-opa-test-"));
   try {
     const wasmFile = path.join(dir, "policy.wasm");
     await writeFile(wasmFile, Buffer.from([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]));

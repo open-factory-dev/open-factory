@@ -12,7 +12,7 @@ import {
   type GateDecision,
   type GateEvaluator,
   type PolicyViolation,
-} from "@factree/spec";
+} from "@open-factory/spec";
 
 const execFileAsync = promisify(execFile);
 
@@ -113,7 +113,7 @@ export function interpretOpaResult(gateName: string, rawResultSet: unknown): Gat
  * Compiles inline Rego source to a WASM binary using the `opa` CLI (when installed locally).
  */
 async function compileRegoWithOpaCli(regoSource: string): Promise<Buffer> {
-  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "factree-opa-compile-"));
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "open-factory-opa-compile-"));
   try {
     const regoPath = path.join(tmpDir, "policy.rego");
     const bundlePath = path.join(tmpDir, "bundle.tar.gz");

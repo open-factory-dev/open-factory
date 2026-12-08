@@ -17,7 +17,7 @@ import {
   type VerifyStep,
   type WorkerDriver,
   type WorkStep,
-} from "@factree/spec";
+} from "@open-factory/spec";
 import { LocalArtifactRouter, sha256Buffer } from "./cas.js";
 import { GateBroker } from "./gate.js";
 import { LedgerSigner } from "./ledger.js";
@@ -527,7 +527,7 @@ export class WorkflowEngine {
 
     const startedAt = new Date().toISOString();
     const execId = `${runId}:${step.id}:${iteration}`;
-    const tmpRoot = path.join(os.tmpdir(), "factree", runId, `${step.id}-${iteration}`);
+    const tmpRoot = path.join(os.tmpdir(), "open-factory", runId, `${step.id}-${iteration}`);
     const inputDir = path.join(tmpRoot, "in");
     const outputDir = path.join(tmpRoot, "out");
     await mkdir(inputDir, { recursive: true });
@@ -713,7 +713,7 @@ export class WorkflowEngine {
         },
         runDetails: {
           builder: {
-            id: `factree-control-plane/${this.ledger.keyId}`,
+            id: `open-factory-control-plane/${this.ledger.keyId}`,
             slsaBuildLevel: sandboxCfg.egress === "deny-all" ? 3 : 2,
           },
           metadata: {
@@ -771,7 +771,7 @@ export class WorkflowEngine {
     const stepInputs = this.resolveStepInputs(step.inputs, artifactMap);
     const startedAt = new Date().toISOString();
     const execId = `${runId}:${step.id}:${iteration}`;
-    const tmpDir = path.join(os.tmpdir(), "factree", runId, `verify-${step.id}-${iteration}`);
+    const tmpDir = path.join(os.tmpdir(), "open-factory", runId, `verify-${step.id}-${iteration}`);
     const artifactPaths = await this.cas.materializeInputs(stepInputs, tmpDir);
 
     const resolvedHoldout =

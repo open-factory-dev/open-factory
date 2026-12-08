@@ -8,7 +8,7 @@ import {
   type FactoryManifest,
   type GateManifest,
   type Task,
-} from "@factree/spec";
+} from "@open-factory/spec";
 
 export function parseFactoryYaml(yamlText: string): FactoryManifest {
   const raw = parseYaml(yamlText);

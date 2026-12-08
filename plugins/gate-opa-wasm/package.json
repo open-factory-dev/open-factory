@@ -1,5 +1,5 @@
 {
-  "name": "@factree/gate-opa-wasm",
+  "name": "@open-factory/gate-opa-wasm",
   "version": "0.1.0",
   "type": "module",
   "main": "./dist/index.js",
@@ -11,7 +11,7 @@
     }
   },
   "dependencies": {
-    "@factree/spec": "0.1.0",
+    "@open-factory/spec": "0.1.0",
     "@open-policy-agent/opa-wasm": "^1.10.0"
   }
 }

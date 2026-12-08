@@ -39,7 +39,7 @@ test("resolveFactoryWithInheritance inherits steps, mandatory gates, and enforce
 });
 
 test("resolveFactoryWithInheritance detects circular extends", async () => {
-  const dir = await mkdtemp(path.join(os.tmpdir(), "factree-cycle-"));
+  const dir = await mkdtemp(path.join(os.tmpdir(), "open-factory-cycle-"));
   try {
     await writeFile(
       path.join(dir, "a.yaml"),
@@ -133,7 +133,7 @@ test("pushOciPack and pullOciPack round-trip over OCI Distribution v1.1 and dete
     return new Response("unexpected route", { status: 404 });
   }) as typeof fetch;
 
-  const tmp = await mkdtemp(path.join(os.tmpdir(), "factree-oci-test-"));
+  const tmp = await mkdtemp(path.join(os.tmpdir(), "open-factory-oci-test-"));
   try {
     const srcFactory = path.join(repoRoot, "examples", "cve-maintenance-pack", "factory.yaml");
     const built = await buildOciPackFromFile(srcFactory, "1.0.0");

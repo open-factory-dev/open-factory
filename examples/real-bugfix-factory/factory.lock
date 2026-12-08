@@ -3,19 +3,19 @@
   "factoryName": "real-bugfix-factory",
   "entries": {
     "sandbox:agent-box": {
-      "ref": "oci://ghcr.io/factree-dev/sandboxes/node-22-claude:v0.1",
-      "digest": "sha256:a3a5f5a6a7df6ebbd83dbbe354c228454fb5cd72c282a0eaaa8fbe4deb60863d",
-      "resolvedAt": "2026-12-07T00:19:59.575Z"
+      "ref": "oci://ghcr.io/open-factory-dev/sandboxes/node-22-claude:v0.1",
+      "digest": "sha256:c8f51a3fccbf8e960c98793d95cdbe7300192654c09e619a9d9f455fe400f92a",
+      "resolvedAt": "2026-12-08T00:37:10.524Z"
     },
     "worker:implement": {
       "ref": "../../plugins/worker-coding-agent/dist/bin.js",
-      "digest": "sha256:5ffa5731c0b7098b753522a010e2f28d07240aa064c9662ea340531315b4175b",
-      "resolvedAt": "2026-12-07T00:19:59.575Z"
+      "digest": "sha256:f0f35c3589156e7ae7189970cc0cf40827571ceab5811b382c8c6a1583202bd0",
+      "resolvedAt": "2026-12-08T00:37:10.524Z"
     },
     "holdout:grade-holdout": {
       "ref": "./holdout",
       "digest": "sha256:21cd86ef97f71c0db618ca990311feef490f94abfd7ea7d44071e6f235d6f392",
-      "resolvedAt": "2026-12-07T00:19:59.575Z"
+      "resolvedAt": "2026-12-08T00:37:10.524Z"
     }
   }
 }

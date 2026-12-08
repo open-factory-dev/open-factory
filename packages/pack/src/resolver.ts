@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { stat } from "node:fs/promises";
 import path from "node:path";
-import type { FactoryManifest, GateManifest } from "@factree/spec";
+import type { FactoryManifest, GateManifest } from "@open-factory/spec";
 import { loadFactoryFile, loadGatesFromDir } from "./loader.js";
 import { mergeFactoryManifests, mergeGates } from "./merge.js";
 import { pullOciPack } from "./oci.js";

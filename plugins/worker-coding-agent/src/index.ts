@@ -5,7 +5,7 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
-import type { Digest, Task } from "@factree/spec";
+import type { Digest, Task } from "@open-factory/spec";
 
 const execFileAsync = promisify(execFile);
 
@@ -216,7 +216,7 @@ export async function runCodingAgentWorker(params: {
     (typeof task.payload.agent === "string" ? (task.payload.agent as AgentBackend) : undefined) ??
     "claude";
 
-  const tmpRoot = await mkdtemp(path.join(os.tmpdir(), "factree-agent-ws-"));
+  const tmpRoot = await mkdtemp(path.join(os.tmpdir(), "open-factory-agent-ws-"));
   const repoDir = path.join(tmpRoot, "repo");
 
   try {

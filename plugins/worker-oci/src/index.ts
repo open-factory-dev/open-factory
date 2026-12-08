@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { DigestSchema } from "@factree/spec";
+import { DigestSchema } from "@open-factory/spec";
 
 export const OCI_CONTRACT_PATHS = {
   INPUT_DIR: "/factory/in",

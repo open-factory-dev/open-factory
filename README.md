@@ -1,34 +1,38 @@
 <div align="center">
 
-# 🏭 factree
+# 🏭 Open Factory
 
 **An open-source Software Factory Control Plane for verifiable, policy-governed AI + CI delivery.**
 
 *Wrap, don't replace.* Orchestrate coding agents, isolated sandboxes, out-of-band holdout verifiers, cryptographic SLSA/agent-trace ledgers, and central security gates from declarative YAML or TypeScript.
 
-[![CI](https://github.com/factree-dev/factree3/actions/workflows/ci.yml/badge.svg)](https://github.com/factree-dev/factree3/actions/workflows/ci.yml)
+[![CI](https://github.com/open-factory-dev/open-factory/actions/workflows/ci.yml/badge.svg)](https://github.com/open-factory-dev/open-factory/actions/workflows/ci.yml)
 [![Node.js](https://img.shields.io/badge/node-%3E%3D22.0.0-brightgreen.svg)](https://nodejs.org/)
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.7-3178c6.svg)](https://www.typescriptlang.org/)
 [![Status](https://img.shields.io/badge/status-v0.1%20alpha-orange.svg)](#roadmap)
 
-[⚡ Quickstart](#-quickstart) • [🧠 Mental Model](#-30-second-mental-model) • [🤖 Supported Agents](#-supported-coding-agents) • [🔌 Plugins](#-starter-plugins) • [🛠️ Write a Plugin](#-how-to-add-plugins) • [💻 CLI Reference](#-cli-reference) • [📐 Architecture RFC](./oss_software_factory_framework_architecture.md) • [📖 Glossary](./GLOSSARY.md)
+[⚡ Quickstart](#-quickstart) • [🧠 Mental Model](#-30-second-mental-model) • [🤖 Supported Agents](#-supported-coding-agents) • [🔌 Plugins](#-starter-plugins) • [🛠️ Write a Plugin](#-how-to-add-plugins) • [💻 CLI Reference](#-cli-reference) • [📖 Glossary](./GLOSSARY.md)
+
+<br />
+
+<img src="./assets/open-factory.gif" alt="Open Factory — composable software factory primitives assembling into different factory topologies" width="880" />
 
 </div>
 
 ---
 
-## ✨ Why `factree`?
+## ✨ Why Open Factory?
 
 Interactive local coding agents (like Claude Code + MCP) are great when you're sitting at your laptop steering a session in 1–3 repos. **They break down once you move to unattended, multi-repo, or regulated delivery:**
 
-- 🧪 **Agents shouldn't grade their own homework:** If an agent shares a workspace and shell with its tests, it can read or weaken assertions to pass. `factree` runs grading inside a physically separate out-of-band **`Verifier`** with hidden holdout tests.
+- 🧪 **Agents shouldn't grade their own homework:** If an agent shares a workspace and shell with its tests, it can read or weaken assertions to pass. Open Factory runs grading inside a physically separate out-of-band **`Verifier`** with hidden holdout tests.
 - 🔁 **No runaway loops or wasted compute:** Bounded repair cycles (`work → verify → sanitized feedback → retry`), hard duration/iteration caps, **zero-cost pauses** while waiting for humans (`AWAITING_HUMAN`), and **mid-workflow replay** from cached artifacts.
 - 🛡️ **Multi-repo governance without drift:** Platform and security teams publish versioned **OCI Factory Packs** (`extends:`) and central **`Gates`** attached via label selectors—downstream repos cannot weaken budgets or delete mandatory security checks.
 - 🔐 **Cryptographic proof across humans, CI, and AI:** Signing keys live strictly inside the Control Plane, emitting signed **Ed25519 in-toto / SLSA + `agent-trace`** attestations bound to immutable `sha256` artifact digests.
 - 🧩 **No vendor lock-in:** Mix Claude Code, Codex CLI, Gemini CLI, deterministic build containers, OPA policies, and human reviewers in one `Workflow`.
 
 > [!TIP]
-> **Rule of thumb:** Actively coding interactively at your laptop? Use Claude Code + MCP directly. Running repeatable, unattended, policy-enforced pipelines across repos or teams? Wrap your agents (and MCP tools) inside `factree`.
+> **Rule of thumb:** Actively coding interactively at your laptop? Use Claude Code + MCP directly. Running repeatable, unattended, policy-enforced pipelines across repos or teams? Wrap your agents (and MCP tools) inside Open Factory.
 
 ---
 
@@ -47,7 +51,7 @@ flowchart LR
     GATE -->|"ALLOW"| PUB["Publisher<br/>(gh PR + Signed Audit)"]
 ```
 
-See [oss_software_factory_framework_architecture.md](./oss_software_factory_framework_architecture.md) for the full 4-layer specification and [GLOSSARY.md](./GLOSSARY.md) for plain-English definitions of every term.
+See [GLOSSARY.md](./GLOSSARY.md) for plain-English definitions of every primitive and term.
 
 ---
 
@@ -56,8 +60,8 @@ See [oss_software_factory_framework_architecture.md](./oss_software_factory_fram
 **Prerequisites:** Node.js `>= 22.0.0` (uses built-in `node:sqlite` and `node:crypto`), `git`. Optional: `claude` / `codex` / `gemini` CLI, `gh` CLI, and Docker.
 
 ```bash
-git clone https://github.com/factree-dev/factree3.git
-cd factree3
+git clone https://github.com/open-factory-dev/open-factory.git
+cd open-factory
 npm install
 npm run build
 npm test
@@ -113,7 +117,7 @@ npm run factory -- resume <RUN_ID> --token <RESUME_TOKEN> --approve \
 With Docker running locally:
 
 ```bash
-docker build -t factree-docker-worker:local examples/docker-isolated-factory
+docker build -t open-factory-docker-worker:local examples/docker-isolated-factory
 npm run factory -- run \
   -f examples/docker-isolated-factory/factory.yaml \
   -t examples/docker-isolated-factory/task.json
@@ -123,7 +127,7 @@ npm run factory -- run \
 
 ## 🤖 Supported Coding Agents
 
-[`@factree/worker-coding-agent`](./plugins/worker-coding-agent) (`factree-coding-agent` CLI) wraps multiple coding harnesses behind the uniform `/factory/in` → `/factory/out` contract. Select the backend with `FACTORY_AGENT` (or `task.payload.agent` / `--agent`):
+[`@open-factory/worker-coding-agent`](./plugins/worker-coding-agent) (`open-factory-coding-agent` CLI) wraps multiple coding harnesses behind the uniform `/factory/in` → `/factory/out` contract. Select the backend with `FACTORY_AGENT` (or `task.payload.agent` / `--agent`):
 
 | Agent (`FACTORY_AGENT`) | CLI Invoked | Modes Supported | Usage & Trace Captured | Auth / Env Vars |
 | :--- | :--- | :--- | :--- | :--- |
@@ -143,19 +147,19 @@ Every integration lives behind a narrow **Service Provider Interface (SPI)** def
 
 | Package | SPI Contract | Driver / Binary Name | What It Does |
 | :--- | :--- | :--- | :--- |
-| [`@factree/sandbox-docker`](./plugins/sandbox-docker) | `SandboxDriver` | `docker`, `local` | Hardened rootless Docker (`--network=none`, `--cap-drop=ALL`, `--security-opt=no-new-privileges`, `--read-only`, `--user uid:gid`, RO/RW mounts) + fast local dev driver resolving `PATH` binaries and scripts |
-| [`@factree/worker-oci`](./plugins/worker-oci) | Worker OCI Contract | `/factory/{in,out,trace.json}` | Zero-SDK container filesystem contract & trace schema validator |
-| [`@factree/worker-coding-agent`](./plugins/worker-coding-agent) | Worker CLI | `factree-coding-agent` | Multi-harness coding & read-only planning worker (`claude`, `codex`, `gemini`, `command`) exporting unified `changes.patch` or `plan.md` + `trace.json` |
-| [`@factree/verifier-testcontainers`](./plugins/verifier-testcontainers) | `VerifierDriver` | `testcontainers` | Out-of-band grading harness: clones `repo.bundle` separately, applies `changes.patch`, runs optional `setupCommand`, executes unseen holdout tests, and sanitizes failure feedback |
-| [`@factree/gate-opa-wasm`](./plugins/gate-opa-wasm) | `GateEvaluator` | `opa-wasm` | Pure sub-millisecond WebAssembly OPA evaluator (`@open-policy-agent/opa-wasm`) with `sha256` caching and fail-closed verdicts |
-| [`@factree/publisher-github-pr`](./plugins/publisher-github-pr) | `PublisherDriver` | `github-pr` | Opens live GitHub PRs via authenticated **`gh` CLI** (or `GITHUB_TOKEN` REST API), pushing branches from an isolated temp clone so your working tree is never touched; defaults to inspectable dry-run markdown + `.patch` |
+| [`@open-factory/sandbox-docker`](./plugins/sandbox-docker) | `SandboxDriver` | `docker`, `local` | Hardened rootless Docker (`--network=none`, `--cap-drop=ALL`, `--security-opt=no-new-privileges`, `--read-only`, `--user uid:gid`, RO/RW mounts) + fast local dev driver resolving `PATH` binaries and scripts |
+| [`@open-factory/worker-oci`](./plugins/worker-oci) | Worker OCI Contract | `/factory/{in,out,trace.json}` | Zero-SDK container filesystem contract & trace schema validator |
+| [`@open-factory/worker-coding-agent`](./plugins/worker-coding-agent) | Worker CLI | `open-factory-coding-agent` | Multi-harness coding & read-only planning worker (`claude`, `codex`, `gemini`, `command`) exporting unified `changes.patch` or `plan.md` + `trace.json` |
+| [`@open-factory/verifier-testcontainers`](./plugins/verifier-testcontainers) | `VerifierDriver` | `testcontainers` | Out-of-band grading harness: clones `repo.bundle` separately, applies `changes.patch`, runs optional `setupCommand`, executes unseen holdout tests, and sanitizes failure feedback |
+| [`@open-factory/gate-opa-wasm`](./plugins/gate-opa-wasm) | `GateEvaluator` | `opa-wasm` | Pure sub-millisecond WebAssembly OPA evaluator (`@open-policy-agent/opa-wasm`) with `sha256` caching and fail-closed verdicts |
+| [`@open-factory/publisher-github-pr`](./plugins/publisher-github-pr) | `PublisherDriver` | `github-pr` | Opens live GitHub PRs via authenticated **`gh` CLI** (or `GITHUB_TOKEN` REST API), pushing branches from an isolated temp clone so your working tree is never touched; defaults to inspectable dry-run markdown + `.patch` |
 | Built-in CLI & Core adapters | `WorkerDriver`, `GateEvaluator` | `manual-approval`, `builtin` | Zero-cost CLI pause/resume approval worker + declarative YAML rule gate evaluator |
 
 ---
 
 ## 🛠️ How to Add Plugins
 
-You rarely need to touch `factree`'s core to support a new tool or language. Choose the lightest extension point that fits:
+You rarely need to touch Open Factory's core to support a new tool or language. Choose the lightest extension point that fits:
 
 ### 1. Add a Custom Worker (Zero Framework SDK — Any Language)
 Any script, CLI binary on `PATH`, or OCI container image works as a `Worker` out of the box. Just read inputs from `$FACTORY_IN` (`/factory/in`) and write outputs to `$FACTORY_OUT` (`/factory/out`):
@@ -211,7 +215,7 @@ spec:
 ### 4. Implement a New SPI Driver (TypeScript)
 To add a brand-new `SandboxDriver` (e.g., Firecracker/E2B), `PublisherDriver` (e.g., ArgoCD/npm), `VerifierDriver`, `GateEvaluator`, or `TriggerAdapter`:
 
-1. Create a workspace package under `plugins/<name>/` depending on `@factree/spec`.
+1. Create a workspace package under `plugins/<name>/` depending on `@open-factory/spec`.
 2. Implement the narrow interface from [`packages/spec/src/spi.ts`](./packages/spec/src/spi.ts) (declaring `handshake: { spiVersion, name, capabilities }`).
 3. Register the driver in `WorkflowEngine`'s `plugins` map (or `GateBroker.registerEvaluator(...)`). *(Dynamic out-of-process gRPC/JSON-RPC plugin loading via YAML is scheduled for v0.5.)*
 
@@ -236,7 +240,7 @@ config:
 ```
 
 - **Policy-safe merge:** Mandatory org `Gates` and `Triggers` append (cannot be deleted downstream), and `budget` keeps the stricter cap.
-- **Typed SDK:** Prefer TypeScript over YAML? Use [`@factree/sdk`](./packages/sdk/src/index.ts) (`defineFactory`, `defineGate`, `workStep`, `verifyStep`, `approveStep`).
+- **Typed SDK:** Prefer TypeScript over YAML? Use [`@open-factory/sdk`](./packages/sdk/src/index.ts) (`defineFactory`, `defineGate`, `workStep`, `verifyStep`, `approveStep`).
 
 ---
 
@@ -273,8 +277,7 @@ Run via `npm run factory -- <command>` (or globally after `npm link -w packages/
 ## 📁 Repository Layout
 
 ```text
-factree3/
-├── oss_software_factory_framework_architecture.md   # Architecture RFC (v0.2)
+open-factory/
 ├── GLOSSARY.md                                      # Plain-English terminology reference
 ├── packages/
 │   ├── spec/        # Canonical IR Zod schemas, in-toto/SLSA predicates, SPI contracts

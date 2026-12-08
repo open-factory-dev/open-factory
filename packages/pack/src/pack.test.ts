@@ -98,7 +98,7 @@ test("mergeFactoryManifests preserves mandatory gates, appends triggers, and kee
 });
 
 test("generateLockfile & verifyLockfile detect local file drift", async () => {
-  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "factree-lock-test-"));
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "open-factory-lock-test-"));
   try {
     const workerFile = path.join(tmpDir, "worker.mjs");
     await writeFile(workerFile, "console.log('v1');\n", "utf8");
