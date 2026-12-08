@@ -1,11 +1,13 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
 import {
   SPI_VERSION,
   TaskSchema,
+  type ExternalPluginConfig,
   type SandboxDriver,
   type Task,
   type WorkerDriver,
@@ -17,7 +19,11 @@ import {
   ControlPlaneStore,
   GateBroker,
   LedgerSigner,
+  LocalArtifactRouter,
+  S3ArtifactRouter,
   WorkflowEngine,
+  loadExternalPlugins,
+  type ArtifactRouter,
   type ControlPlanePlugins,
   type EngineEvent,
 } from "@open-factory/core";
@@ -33,12 +39,15 @@ import {
   resolveFactoryWithInheritance,
   validateWorkflowGraph,
   verifyLockfile,
+  verifyPackCosignSignature,
   writeLockfile,
   writeOciPackLayout,
 } from "@open-factory/pack";
 import { GithubPrPublisherDriver } from "@open-factory/publisher-github-pr";
 import { DockerSandboxDriver, LocalProcessSandboxDriver } from "@open-factory/sandbox-docker";
+import { FirecrackerSandboxDriver } from "@open-factory/sandbox-firecracker";
 import { TestcontainersVerifierDriver } from "@open-factory/verifier-testcontainers";
+import { SlackApprovalWorkerDriver } from "@open-factory/worker-slack-approval";
 
 interface ParsedArgs {
   command: string;
@@ -112,12 +121,17 @@ export class ManualApprovalWorkerDriver implements WorkerDriver {
 function createDefaultPlugins(stateDir: string, workspaceRoot: string): ControlPlanePlugins {
   const verifier = new TestcontainersVerifierDriver();
   const manualApprover = new ManualApprovalWorkerDriver();
+  const slackApprover = new SlackApprovalWorkerDriver();
   return {
     sandboxes: new Map<string, SandboxDriver>([
       ["docker", new DockerSandboxDriver()],
       ["local", new LocalProcessSandboxDriver(workspaceRoot)],
+      ["firecracker", new FirecrackerSandboxDriver()],
     ]),
-    workers: new Map<string, WorkerDriver>([["manual-approval", manualApprover]]),
+    workers: new Map<string, WorkerDriver>([
+      ["manual-approval", manualApprover],
+      ["slack-approval", slackApprover],
+    ]),
     verifiers: new Map([
       ["testcontainers", verifier],
       ["default", verifier],
@@ -128,25 +142,75 @@ function createDefaultPlugins(stateDir: string, workspaceRoot: string): ControlP
   };
 }
 
+function createArtifactRouter(
+  stateDir: string,
+  flags: Record<string, string | boolean>,
+): ArtifactRouter {
+  const bucket =
+    typeof flags["s3-bucket"] === "string"
+      ? flags["s3-bucket"]
+      : process.env.FACTORY_CAS_S3_BUCKET;
+  if (!bucket) {
+    return new LocalArtifactRouter(stateDir);
+  }
+  const region =
+    typeof flags["s3-region"] === "string"
+      ? flags["s3-region"]
+      : (process.env.AWS_REGION ?? process.env.FACTORY_CAS_S3_REGION ?? "us-east-1");
+  const endpoint =
+    typeof flags["s3-endpoint"] === "string"
+      ? flags["s3-endpoint"]
+      : (process.env.FACTORY_CAS_S3_ENDPOINT ?? `https://s3.${region}.amazonaws.com`);
+  const accessKeyId = process.env.AWS_ACCESS_KEY_ID ?? "";
+  const secretAccessKey = process.env.AWS_SECRET_ACCESS_KEY ?? "";
+  return new S3ArtifactRouter({
+    bucket,
+    region,
+    endpoint,
+    accessKeyId,
+    secretAccessKey,
+    prefix: process.env.FACTORY_CAS_S3_PREFIX,
+    cacheDir: stateDir,
+  });
+}
+
+type LoadedExternalPlugins = Awaited<ReturnType<typeof loadExternalPlugins>>;
+
+async function attachExternalPlugins(
+  plugins: ControlPlanePlugins,
+  gateBroker: GateBroker,
+  pluginConfigs: ExternalPluginConfig[] | undefined,
+  workspaceRoot: string,
+): Promise<LoadedExternalPlugins | undefined> {
+  if (!pluginConfigs || pluginConfigs.length === 0) return undefined;
+  const ext = await loadExternalPlugins(pluginConfigs, workspaceRoot);
+  for (const [k, v] of ext.sandboxes) plugins.sandboxes.set(k, v);
+  for (const [k, v] of ext.workers) plugins.workers.set(k, v);
+  for (const [k, v] of ext.verifiers) plugins.verifiers.set(k, v);
+  for (const [k, v] of ext.publishers) plugins.publishers.set(k, v);
+  for (const ev of ext.gates) gateBroker.registerEvaluator(ev);
+  return ext;
+}
+
 function printEvent(ev: EngineEvent): void {
   const prefix = ev.stepId ? `[${ev.runId} | ${ev.stepId}]` : `[${ev.runId}]`;
   console.log(`${prefix} ${ev.message}`);
 }
 
 function printUsage(): void {
-  console.log(`open-factory (v0.1) — OSS Software Factory Framework CLI
+  console.log(`open-factory (v0.5) — OSS Software Factory Framework CLI
 
 Usage:
   factory validate -f <factory.yaml> [--gates <dir>]
   factory lock     -f <factory.yaml> [-o <factory.lock>]
-  factory run      -f <factory.yaml> (-t <task.json> | --prompt "<text>" | --issue <num>) [--repo <dir>] [--gates <dir>] [--lock <factory.lock>] [--frozen-lockfile] [--state-dir .factory]
-  factory resume   <runId> --token <resumeToken> [--approve | --reject] [--state-dir .factory]
-  factory replay   <runId> --from <stepId> [--workspace <dir>] [--state-dir .factory]
-  factory inspect  <runId> [--state-dir .factory]
+  factory run      -f <factory.yaml> (-t <task.json> | --prompt "<text>" | --issue <num>) [--repo <dir>] [--proxy] [--s3-bucket <name>] [--gates <dir>] [--lock <factory.lock>] [--frozen-lockfile] [--state-dir .factory]
+  factory resume   <runId> --token <resumeToken> [--approve | --reject] [--answer "<text>" | --response <file>] [--proxy] [--state-dir .factory]
+  factory replay   <runId> --from <stepId> [--workspace <dir>] [--proxy] [--state-dir .factory]
+  factory inspect  <runId> [--export-sigstore <dir>] [--state-dir .factory]
   factory runs     [--state-dir .factory]
   factory pack     build -f <factory.yaml> -o <outDir> [--version 0.1.0]
   factory pack     push  -f <factory.yaml> --to <oci://...> [--token <bearer>]
-  factory pack     pull  <oci://...> [-o <destDir>] [--token <bearer>]
+  factory pack     pull  <oci://...> [-o <destDir>] [--token <bearer>] [--verify-cosign] [--cosign-key <pub>]
 `);
 }
 
@@ -257,8 +321,26 @@ export async function runCli(argv: string[]): Promise<number> {
     if (sub === "pull") {
       const ref = positionals[1];
       if (!ref) {
-        console.error("Usage: factory pack pull <oci://...> [-o <destDir>]");
+        console.error("Usage: factory pack pull <oci://...> [-o <destDir>] [--verify-cosign]");
         return 1;
+      }
+      if (flags["verify-cosign"]) {
+        const verification = await verifyPackCosignSignature(ref, {
+          publicKeyPath: typeof flags["cosign-key"] === "string" ? flags["cosign-key"] : undefined,
+          certificateIdentityRegexp:
+            typeof flags["cert-identity-regexp"] === "string"
+              ? flags["cert-identity-regexp"]
+              : undefined,
+          certificateOidcIssuer:
+            typeof flags["cert-oidc-issuer"] === "string"
+              ? flags["cert-oidc-issuer"]
+              : undefined,
+        });
+        if (!verification.verified) {
+          console.error(`Cosign verification failed for ${ref}: ${verification.output}`);
+          return 1;
+        }
+        console.log(`Cosign signature verified for ${ref}`);
       }
       const destDir = path.resolve(
         process.cwd(),
@@ -303,6 +385,19 @@ export async function runCli(argv: string[]): Promise<number> {
     console.log(`  Sandboxes:  ${Object.keys(ir.factory.config.sandboxes).join(", ") || "none"}`);
     console.log(`  Gates:      ${ir.gates.map((g) => g.metadata.name).join(", ") || "none"}`);
     console.log(`  Publishers: ${ir.factory.config.publishers.map((p) => p.name).join(", ") || "none"}`);
+    const extPlugins = ir.factory.config.plugins ?? [];
+    if (extPlugins.length > 0) {
+      console.log(`  Plugins:    ${extPlugins.map((p) => `${p.kind}:${p.name}`).join(", ")}`);
+    }
+    const hooksCfg = ir.factory.config.hooks;
+    if (hooksCfg) {
+      const activeHooks = Object.entries(hooksCfg)
+        .filter(([, list]) => Array.isArray(list) && list.length > 0)
+        .map(([ev, list]) => `${ev}(${list.length})`);
+      if (activeHooks.length > 0) {
+        console.log(`  Hooks:      ${activeHooks.join(", ")}`);
+      }
+    }
     return 0;
   }
 
@@ -370,22 +465,39 @@ export async function runCli(argv: string[]): Promise<number> {
     }
 
     const ir = compileToCanonicalIR(factory, gates, lock);
+    const plugins = createDefaultPlugins(stateDir, baseDir);
+    const gateBroker = new GateBroker([
+      new BuiltinGateEvaluator(),
+      new OpaWasmGateEvaluator(baseDir),
+    ]);
+    const extRegistry = await attachExternalPlugins(
+      plugins,
+      gateBroker,
+      ir.factory.config.plugins,
+      baseDir,
+    );
     const engine = new WorkflowEngine({
       stateDir,
       workspaceRoot: baseDir,
-      gateBroker: new GateBroker([
-        new BuiltinGateEvaluator(),
-        new OpaWasmGateEvaluator(baseDir),
-      ]),
-      plugins: createDefaultPlugins(stateDir, baseDir),
+      cas: createArtifactRouter(stateDir, flags),
+      gateBroker,
+      plugins,
     });
 
     try {
-      const summary = await engine.run(ir, task, { onEvent: printEvent, repoPath });
+      const enableProxy = Boolean(flags.proxy);
+      const summary = await engine.run(ir, task, {
+        onEvent: printEvent,
+        repoPath,
+        enableProxy,
+      });
+      const meteredByProxy = enableProxy || Boolean(ir.factory.config.workflow.budget?.enforceProxyMetering);
       console.log(`\nRun ${summary.run.id}: ${summary.run.status}`);
       console.log(`  Signed Attestations: ${summary.attestationCount}`);
       console.log(`  Gate Verdict:        ${summary.gateVerdict}`);
-      console.log(`  Advisory Cost (USD): $${summary.run.totalCostUsd.toFixed(4)}`);
+      console.log(
+        `  Cost (USD):          $${summary.run.totalCostUsd.toFixed(4)} (${meteredByProxy ? "control-plane-proxy" : "advisory"})`,
+      );
       if (summary.run.status === "AWAITING_HUMAN" && summary.run.resumeToken) {
         console.log(
           `  Resume Command:      factory resume ${summary.run.id} --token ${summary.run.resumeToken} --approve`,
@@ -399,6 +511,7 @@ export async function runCli(argv: string[]): Promise<number> {
       }
       return summary.run.status === "SUCCEEDED" || summary.run.status === "AWAITING_HUMAN" ? 0 : 1;
     } finally {
+      await extRegistry?.closeAll().catch(() => undefined);
       engine.store.close();
     }
   }
@@ -416,18 +529,47 @@ export async function runCli(argv: string[]): Promise<number> {
         ? path.resolve(process.cwd(), flags.workspace)
         : process.cwd();
 
+    let responsePayload: Record<string, unknown> | string | undefined;
+    if (typeof flags.response === "string") {
+      const raw = await readFile(path.resolve(process.cwd(), flags.response), "utf8");
+      try {
+        responsePayload = JSON.parse(raw) as Record<string, unknown>;
+      } catch {
+        responsePayload = raw;
+      }
+    } else if (typeof flags.answer === "string") {
+      responsePayload = flags.answer;
+    }
+
+    const plugins = createDefaultPlugins(stateDir, workspaceRoot);
+    const gateBroker = new GateBroker([
+      new BuiltinGateEvaluator(),
+      new OpaWasmGateEvaluator(workspaceRoot),
+    ]);
     const engine = new WorkflowEngine({
       stateDir,
       workspaceRoot,
-      gateBroker: new GateBroker([
-        new BuiltinGateEvaluator(),
-        new OpaWasmGateEvaluator(workspaceRoot),
-      ]),
-      plugins: createDefaultPlugins(stateDir, workspaceRoot),
+      cas: createArtifactRouter(stateDir, flags),
+      gateBroker,
+      plugins,
     });
 
+    let extRegistry: LoadedExternalPlugins | undefined;
     try {
-      const summary = await engine.resume(runId, token, approved, { onEvent: printEvent });
+      const existingRun = engine.store.getRun(runId);
+      if (existingRun?.ir.factory.config.plugins?.length) {
+        extRegistry = await attachExternalPlugins(
+          plugins,
+          gateBroker,
+          existingRun.ir.factory.config.plugins,
+          workspaceRoot,
+        );
+      }
+      const summary = await engine.resume(runId, token, approved, {
+        onEvent: printEvent,
+        enableProxy: Boolean(flags.proxy),
+        responsePayload,
+      });
       console.log(`\nResumed Run ${summary.run.id}: ${summary.run.status}`);
       console.log(`  Gate Verdict:        ${summary.gateVerdict}`);
       for (const pub of summary.publications) {
@@ -435,6 +577,7 @@ export async function runCli(argv: string[]): Promise<number> {
       }
       return summary.run.status === "SUCCEEDED" ? 0 : 1;
     } finally {
+      await extRegistry?.closeAll().catch(() => undefined);
       engine.store.close();
     }
   }
@@ -452,24 +595,41 @@ export async function runCli(argv: string[]): Promise<number> {
         ? path.resolve(process.cwd(), flags.workspace)
         : process.cwd();
 
+    const plugins = createDefaultPlugins(stateDir, workspaceRoot);
+    const gateBroker = new GateBroker([
+      new BuiltinGateEvaluator(),
+      new OpaWasmGateEvaluator(workspaceRoot),
+    ]);
     const engine = new WorkflowEngine({
       stateDir,
       workspaceRoot,
-      gateBroker: new GateBroker([
-        new BuiltinGateEvaluator(),
-        new OpaWasmGateEvaluator(workspaceRoot),
-      ]),
-      plugins: createDefaultPlugins(stateDir, workspaceRoot),
+      cas: createArtifactRouter(stateDir, flags),
+      gateBroker,
+      plugins,
     });
 
+    let extRegistry: LoadedExternalPlugins | undefined;
     try {
-      const summary = await engine.replay(sourceRunId, fromStep, { onEvent: printEvent });
+      const existingRun = engine.store.getRun(sourceRunId);
+      if (existingRun?.ir.factory.config.plugins?.length) {
+        extRegistry = await attachExternalPlugins(
+          plugins,
+          gateBroker,
+          existingRun.ir.factory.config.plugins,
+          workspaceRoot,
+        );
+      }
+      const summary = await engine.replay(sourceRunId, fromStep, {
+        onEvent: printEvent,
+        enableProxy: Boolean(flags.proxy),
+      });
       console.log(`\nReplay Run ${summary.run.id}: ${summary.run.status}`);
       console.log(`  Replayed From:       ${sourceRunId} @ ${fromStep}`);
       console.log(`  Signed Attestations: ${summary.attestationCount}`);
       console.log(`  Gate Verdict:        ${summary.gateVerdict}`);
       return summary.run.status === "SUCCEEDED" ? 0 : 1;
     } finally {
+      await extRegistry?.closeAll().catch(() => undefined);
       engine.store.close();
     }
   }
@@ -528,6 +688,16 @@ export async function runCli(argv: string[]): Promise<number> {
         for (const p of pubs) {
           console.log(`  - ${p.publisherName}: ${p.result.url ?? p.result.publishId}`);
         }
+      }
+      if (typeof flags["export-sigstore"] === "string") {
+        const exportDir = path.resolve(process.cwd(), flags["export-sigstore"]);
+        await mkdir(exportDir, { recursive: true });
+        for (const a of attestations) {
+          const bundle = signer.exportSigstoreBundle(a);
+          const outFile = path.join(exportDir, `${a.id}.sigstore.json`);
+          await writeFile(outFile, JSON.stringify(bundle, null, 2), "utf8");
+        }
+        console.log(`\nExported ${attestations.length} Sigstore v0.3 DSSE bundle(s) to ${exportDir}`);
       }
       return 0;
     } finally {

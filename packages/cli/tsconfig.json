@@ -10,7 +10,9 @@
     { "path": "../pack" },
     { "path": "../core" },
     { "path": "../../plugins/worker-oci" },
+    { "path": "../../plugins/worker-slack-approval" },
     { "path": "../../plugins/sandbox-docker" },
+    { "path": "../../plugins/sandbox-firecracker" },
     { "path": "../../plugins/verifier-testcontainers" },
     { "path": "../../plugins/gate-opa-wasm" },
     { "path": "../../plugins/publisher-github-pr" }

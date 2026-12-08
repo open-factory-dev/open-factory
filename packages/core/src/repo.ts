@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import type { ArtifactRef } from "@open-factory/spec";
+import type { ArtifactRouter } from "./cas.js";
 import type { LocalArtifactRouter } from "./cas.js";
 
 const execFileAsync = promisify(execFile);
@@ -23,7 +24,7 @@ async function isGitRepo(dirPath: string): Promise<boolean> {
  */
 export async function snapshotRepoToCas(
   repoPath: string,
-  cas: LocalArtifactRouter,
+  cas: ArtifactRouter,
 ): Promise<ArtifactRef> {
   const absRepo = path.resolve(repoPath);
   const tmpDir = await mkdtemp(path.join(os.tmpdir(), "open-factory-repo-snap-"));

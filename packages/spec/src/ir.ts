@@ -58,8 +58,45 @@ export const BudgetConfigSchema = z.object({
   maxDuration: DurationSchema.optional(),
   maxCostUsd: z.number().positive().optional(),
   maxIterations: z.number().int().positive().optional(),
+  enforceProxyMetering: z.boolean().optional(),
 });
 export type BudgetConfig = z.infer<typeof BudgetConfigSchema>;
+
+export const HookActionSchema = z
+  .object({
+    name: z.string().min(1),
+    matchSteps: z.array(z.string()).optional(),
+    run: z.array(z.string().min(1)).min(1).optional(),
+    webhook: z.string().url().optional(),
+    headers: z.record(z.string()).optional(),
+    timeout: DurationSchema.optional(),
+    continueOnError: z.boolean().default(false),
+  })
+  .refine((h) => Boolean(h.run || h.webhook), {
+    message: "Hook must specify either 'run' command or 'webhook' URL",
+  });
+export type HookAction = z.infer<typeof HookActionSchema>;
+
+export const HooksConfigSchema = z.object({
+  beforeRun: z.array(HookActionSchema).default([]),
+  afterRun: z.array(HookActionSchema).default([]),
+  beforeStep: z.array(HookActionSchema).default([]),
+  afterStep: z.array(HookActionSchema).default([]),
+  onRetry: z.array(HookActionSchema).default([]),
+  onAwaitingHuman: z.array(HookActionSchema).default([]),
+  onGateDeny: z.array(HookActionSchema).default([]),
+  onFailure: z.array(HookActionSchema).default([]),
+});
+export type HooksConfig = z.infer<typeof HooksConfigSchema>;
+
+export const ExternalPluginConfigSchema = z.object({
+  kind: z.enum(["sandbox", "worker", "verifier", "gate", "publisher"]),
+  name: z.string().min(1),
+  transport: z.enum(["stdio-jsonrpc"]).default("stdio-jsonrpc"),
+  command: z.array(z.string().min(1)).min(1),
+  env: z.record(z.string()).optional(),
+});
+export type ExternalPluginConfig = z.infer<typeof ExternalPluginConfigSchema>;
 
 export const FailureLoopSchema = z.object({
   loopTo: z.string().min(1),
@@ -144,6 +181,8 @@ export const FactoryManifestSchema = z.object({
     extends: z.string().optional(),
     blueprint: z.string().optional(),
     taskSchema: z.string().optional(),
+    plugins: z.array(ExternalPluginConfigSchema).optional(),
+    hooks: HooksConfigSchema.optional(),
     sandboxes: z.record(SandboxConfigSchema).default({}),
     workflow: WorkflowConfigSchema.default({ steps: [] }),
     triggers: z.array(TriggerConfigSchema).default([]),
@@ -174,7 +213,7 @@ export const GateManifestSchema = z.object({
   metadata: MetadataSchema,
   spec: z.object({
     selector: GateSelectorSchema.default({}),
-    engine: z.enum(["builtin", "opa-wasm", "cel"]).default("builtin"),
+    engine: z.string().min(1).default("builtin"),
     requiredPredicates: z.array(z.string()).default([]),
     policy: z.string().optional(),
     wasmPath: z.string().optional(),

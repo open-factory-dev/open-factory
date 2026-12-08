@@ -1,8 +1,10 @@
 import {
   parseDurationMs,
   type BudgetConfig,
+  type ExternalPluginConfig,
   type FactoryManifest,
   type GateManifest,
+  type HooksConfig,
   type PublisherConfig,
 } from "@open-factory/spec";
 
@@ -30,7 +32,49 @@ function mergeBudgets(base?: BudgetConfig, override?: BudgetConfig): BudgetConfi
     maxIterations = Math.min(base.maxIterations, override.maxIterations);
   }
 
-  return { maxDuration, maxCostUsd, maxIterations };
+  return {
+    maxDuration,
+    maxCostUsd,
+    maxIterations,
+    enforceProxyMetering: Boolean(base.enforceProxyMetering || override.enforceProxyMetering),
+  };
+}
+
+function mergeHooks(base?: HooksConfig, override?: HooksConfig): HooksConfig | undefined {
+  if (!base && !override) return undefined;
+  const empty: HooksConfig = {
+    beforeRun: [],
+    afterRun: [],
+    beforeStep: [],
+    afterStep: [],
+    onRetry: [],
+    onAwaitingHuman: [],
+    onGateDeny: [],
+    onFailure: [],
+  };
+  const b = base ?? empty;
+  const o = override ?? empty;
+  // Additive merge: inherited org observability/audit hooks are always retained
+  return {
+    beforeRun: [...b.beforeRun, ...o.beforeRun],
+    afterRun: [...b.afterRun, ...o.afterRun],
+    beforeStep: [...b.beforeStep, ...o.beforeStep],
+    afterStep: [...b.afterStep, ...o.afterStep],
+    onRetry: [...b.onRetry, ...o.onRetry],
+    onAwaitingHuman: [...b.onAwaitingHuman, ...o.onAwaitingHuman],
+    onGateDeny: [...b.onGateDeny, ...o.onGateDeny],
+    onFailure: [...b.onFailure, ...o.onFailure],
+  };
+}
+
+function mergePlugins(
+  base: ExternalPluginConfig[],
+  override: ExternalPluginConfig[],
+): ExternalPluginConfig[] {
+  const byKey = new Map<string, ExternalPluginConfig>();
+  for (const p of base) byKey.set(`${p.kind}:${p.name}`, p);
+  for (const p of override) byKey.set(`${p.kind}:${p.name}`, p);
+  return Array.from(byKey.values());
 }
 
 function mergePublishers(
@@ -89,6 +133,8 @@ export function mergeFactoryManifests(
       extends: override.config.extends,
       blueprint: override.config.blueprint ?? base.config.blueprint,
       taskSchema: override.config.taskSchema ?? base.config.taskSchema,
+      plugins: mergePlugins(base.config.plugins ?? [], override.config.plugins ?? []),
+      hooks: mergeHooks(base.config.hooks, override.config.hooks),
       sandboxes: {
         ...base.config.sandboxes,
         ...override.config.sandboxes,

@@ -18,9 +18,11 @@ import {
   type WorkerDriver,
   type WorkStep,
 } from "@open-factory/spec";
-import { LocalArtifactRouter, sha256Buffer } from "./cas.js";
+import { LocalArtifactRouter, sha256Buffer, type ArtifactRouter } from "./cas.js";
 import { GateBroker } from "./gate.js";
+import { HookRunner } from "./hooks.js";
 import { LedgerSigner } from "./ledger.js";
+import { LlmCredentialProxy } from "./proxy.js";
 import { snapshotRepoToCas } from "./repo.js";
 import { ControlPlaneStore, type RunRecord } from "./store.js";
 
@@ -54,6 +56,11 @@ export interface RunOptions {
   onEvent?: (event: EngineEvent) => void;
   publisherFilter?: string[];
   repoPath?: string;
+  enableProxy?: boolean;
+}
+
+export interface ResumeOptions extends RunOptions {
+  responsePayload?: Record<string, unknown> | string;
 }
 
 export interface RunSummary {
@@ -66,9 +73,10 @@ export interface RunSummary {
 
 export class WorkflowEngine {
   readonly store: ControlPlaneStore;
-  readonly cas: LocalArtifactRouter;
+  readonly cas: ArtifactRouter;
   readonly ledger: LedgerSigner;
   readonly gateBroker: GateBroker;
+  readonly hookRunner: HookRunner;
   readonly plugins: ControlPlanePlugins;
   private readonly workspaceRoot: string;
 
@@ -76,9 +84,10 @@ export class WorkflowEngine {
     stateDir: string;
     workspaceRoot?: string;
     store?: ControlPlaneStore;
-    cas?: LocalArtifactRouter;
+    cas?: ArtifactRouter;
     ledger?: LedgerSigner;
     gateBroker?: GateBroker;
+    hookRunner?: HookRunner;
     plugins: ControlPlanePlugins;
   }) {
     this.workspaceRoot = params.workspaceRoot ?? process.cwd();
@@ -86,6 +95,7 @@ export class WorkflowEngine {
     this.cas = params.cas ?? new LocalArtifactRouter(params.stateDir);
     this.ledger = params.ledger ?? LedgerSigner.loadOrCreate(path.join(params.stateDir, "keys"));
     this.gateBroker = params.gateBroker ?? new GateBroker();
+    this.hookRunner = params.hookRunner ?? new HookRunner(this.workspaceRoot);
     this.plugins = params.plugins;
   }
 
@@ -186,7 +196,7 @@ export class WorkflowEngine {
     runId: string,
     resumeToken: string,
     approved: boolean,
-    opts: RunOptions = {},
+    opts: ResumeOptions = {},
   ): Promise<RunSummary> {
     const run = this.store.getRun(runId);
     if (!run) throw new Error(`Run "${runId}" not found`);
@@ -209,6 +219,13 @@ export class WorkflowEngine {
         finishedAt: new Date().toISOString(),
         errorMessage: `Human approval rejected at step "${run.currentStepId}"`,
       });
+      await this.hookRunner.fire(run.ir.factory.config.hooks, "onFailure", {
+        runId,
+        factoryName: run.factoryName,
+        stepId: run.currentStepId,
+        status: "FAILED",
+        error: `Human approval rejected at step "${run.currentStepId}"`,
+      });
       return this.buildSummary(runId, {}, "SKIPPED");
     }
 
@@ -229,6 +246,21 @@ export class WorkflowEngine {
           artifactMap[`${exec.stepId}.${k}`] = v;
         }
       }
+    }
+
+    // If human supplied structured Q&A answers on resume, persist as immutable CAS Artifact
+    if (opts.responsePayload !== undefined && run.currentStepId) {
+      const content =
+        typeof opts.responsePayload === "string"
+          ? opts.responsePayload
+          : JSON.stringify(opts.responsePayload, null, 2);
+      const mediaType =
+        typeof opts.responsePayload === "string" ? "text/plain" : "application/json";
+      const fileName = typeof opts.responsePayload === "string" ? "answers.txt" : "answers.json";
+      const answersRef = await this.cas.put(fileName, content, mediaType);
+      artifactMap[`${run.currentStepId}.answers`] = answersRef;
+      artifactMap[`${run.currentStepId}.${fileName}`] = answersRef;
+      artifactMap["answers"] = answersRef;
     }
 
     this.store.updateRun(runId, { status: "RUNNING", resumeToken: undefined });
@@ -258,21 +290,55 @@ export class WorkflowEngine {
       }, maxDurationMs);
     }
 
+    const hooks = ir.factory.config.hooks;
+    const factoryName = ir.factory.metadata.name;
+    const useProxy = Boolean(budget?.enforceProxyMetering || opts.enableProxy);
+    let proxy: LlmCredentialProxy | undefined;
+
+    if (useProxy) {
+      proxy = new LlmCredentialProxy({
+        maxCostUsd,
+        onBudgetExceeded: (stats) => {
+          abortController.abort(
+            new Error(
+              `Control-Plane Proxy hard budget exceeded: $${stats.totalCostUsd.toFixed(4)} > $${maxCostUsd?.toFixed(2)}`,
+            ),
+          );
+        },
+      });
+      await proxy.start();
+    }
+
     const stepIterations = new Map<string, number>();
     let totalCostUsd = this.store.getRun(runId)?.totalCostUsd ?? 0;
     let pendingFeedback: string | undefined;
 
     try {
+      if (startIndex === 0) {
+        await this.hookRunner.fire(hooks, "beforeRun", {
+          runId,
+          factoryName,
+          status: "RUNNING",
+          data: { taskId: task.id, taskTitle: task.title, proxyActive: useProxy },
+        });
+      }
+
       let idx = startIndex;
       while (idx < steps.length) {
         if (abortController.signal.aborted) {
-          return this.failBudget(runId, artifactMap, `Workflow exceeded maxDuration (${budget?.maxDuration})`, opts);
+          const reason =
+            abortController.signal.reason instanceof Error
+              ? abortController.signal.reason.message
+              : `Workflow exceeded maxDuration (${budget?.maxDuration})`;
+          return await this.failBudget(runId, factoryName, hooks, artifactMap, reason, opts);
         }
         if (maxCostUsd !== undefined && totalCostUsd > maxCostUsd) {
-          return this.failBudget(
+          return await this.failBudget(
             runId,
+            factoryName,
+            hooks,
             artifactMap,
-            `Advisory cost $${totalCostUsd.toFixed(2)} exceeded maxCostUsd $${maxCostUsd.toFixed(2)}`,
+            `${useProxy ? "Proxy-metered" : "Advisory"} cost $${totalCostUsd.toFixed(4)} exceeded maxCostUsd $${maxCostUsd.toFixed(2)}`,
             opts,
           );
         }
@@ -290,6 +356,15 @@ export class WorkflowEngine {
           message: `Running ${step.kind} step "${step.id}" (iteration ${iteration})`,
         });
 
+        await this.hookRunner.fire(hooks, "beforeStep", {
+          runId,
+          factoryName,
+          stepId: step.id,
+          stepKind: step.kind,
+          iteration,
+          status: "RUNNING",
+        });
+
         if (step.kind === "work") {
           const stepCost = await this.executeWorkStep(
             runId,
@@ -301,10 +376,20 @@ export class WorkflowEngine {
             pendingFeedback,
             abortController.signal,
             opts,
+            proxy,
           );
           pendingFeedback = undefined;
           totalCostUsd += stepCost;
           this.store.updateRun(runId, { totalCostUsd });
+          await this.hookRunner.fire(hooks, "afterStep", {
+            runId,
+            factoryName,
+            stepId: step.id,
+            stepKind: step.kind,
+            iteration,
+            status: "SUCCEEDED",
+            data: { stepCostUsd: stepCost, totalCostUsd },
+          });
           idx += 1;
         } else if (step.kind === "verify") {
           const outcome = await this.executeVerifyStep(
@@ -317,6 +402,15 @@ export class WorkflowEngine {
             opts,
           );
           if (outcome.passed) {
+            await this.hookRunner.fire(hooks, "afterStep", {
+              runId,
+              factoryName,
+              stepId: step.id,
+              stepKind: step.kind,
+              iteration,
+              status: "SUCCEEDED",
+              data: { passRate: outcome.passRate },
+            });
             idx += 1;
           } else if (step.onFailure && iteration < step.onFailure.maxIterations) {
             const loopIdx = steps.findIndex((s) => s.id === step.onFailure!.loopTo);
@@ -328,6 +422,19 @@ export class WorkflowEngine {
               iteration,
               message: `Verification failed (passRate=${outcome.passRate}); looping to "${step.onFailure.loopTo}" (${iteration}/${step.onFailure.maxIterations})`,
             });
+            await this.hookRunner.fire(hooks, "onRetry", {
+              runId,
+              factoryName,
+              stepId: step.id,
+              stepKind: step.kind,
+              iteration,
+              status: "RETRYING",
+              data: {
+                loopTo: step.onFailure.loopTo,
+                maxIterations: step.onFailure.maxIterations,
+                passRate: outcome.passRate,
+              },
+            });
             idx = loopIdx;
           } else {
             const reason = `Verification step "${step.id}" failed after ${iteration} attempt(s): ${outcome.sanitizedFeedback}`;
@@ -335,6 +442,21 @@ export class WorkflowEngine {
               status: "FAILED",
               finishedAt: new Date().toISOString(),
               errorMessage: reason,
+            });
+            await this.hookRunner.fire(hooks, "onFailure", {
+              runId,
+              factoryName,
+              stepId: step.id,
+              stepKind: step.kind,
+              iteration,
+              status: "FAILED",
+              error: reason,
+            });
+            await this.hookRunner.fire(hooks, "afterRun", {
+              runId,
+              factoryName,
+              status: "FAILED",
+              error: reason,
             });
             opts.onEvent?.({ type: "run:finished", runId, message: reason });
             return this.buildSummary(runId, artifactMap, "SKIPPED");
@@ -354,6 +476,15 @@ export class WorkflowEngine {
               currentStepId: step.id,
               resumeToken: outcome.resumeToken,
             });
+            await this.hookRunner.fire(hooks, "onAwaitingHuman", {
+              runId,
+              factoryName,
+              stepId: step.id,
+              stepKind: step.kind,
+              iteration,
+              status: "AWAITING_HUMAN",
+              resumeToken: outcome.resumeToken,
+            });
             opts.onEvent?.({
               type: "step:awaiting-human",
               runId,
@@ -362,17 +493,34 @@ export class WorkflowEngine {
             });
             return this.buildSummary(runId, artifactMap, "SKIPPED");
           }
+          await this.hookRunner.fire(hooks, "afterStep", {
+            runId,
+            factoryName,
+            stepId: step.id,
+            stepKind: step.kind,
+            iteration,
+            status: "SUCCEEDED",
+          });
           idx += 1;
         }
 
         if (maxDurationMs && Date.now() - runStartMs > maxDurationMs) {
-          return this.failBudget(runId, artifactMap, `Workflow exceeded maxDuration (${budget?.maxDuration})`, opts);
+          return await this.failBudget(
+            runId,
+            factoryName,
+            hooks,
+            artifactMap,
+            `Workflow exceeded maxDuration (${budget?.maxDuration})`,
+            opts,
+          );
         }
         if (maxCostUsd !== undefined && totalCostUsd > maxCostUsd) {
-          return this.failBudget(
+          return await this.failBudget(
             runId,
+            factoryName,
+            hooks,
             artifactMap,
-            `Advisory cost $${totalCostUsd.toFixed(2)} exceeded maxCostUsd $${maxCostUsd.toFixed(2)}`,
+            `${useProxy ? "Proxy-metered" : "Advisory"} cost $${totalCostUsd.toFixed(4)} exceeded maxCostUsd $${maxCostUsd.toFixed(2)}`,
             opts,
           );
         }
@@ -418,10 +566,24 @@ export class WorkflowEngine {
           const violationText = gateEval.results
             .flatMap((r) => r.decision.violations.map((v) => `[${v.gate}/${v.ruleId}] ${v.message}`))
             .join("; ");
+          const finalStatus = gateEval.verdict === "ESCALATE_HUMAN" ? "AWAITING_HUMAN" : "GATE_DENIED";
           this.store.updateRun(runId, {
-            status: gateEval.verdict === "ESCALATE_HUMAN" ? "AWAITING_HUMAN" : "GATE_DENIED",
+            status: finalStatus,
             finishedAt: new Date().toISOString(),
             errorMessage: `Gate ${gateEval.verdict} for publisher "${pub.name}": ${violationText}`,
+          });
+          await this.hookRunner.fire(hooks, "onGateDeny", {
+            runId,
+            factoryName,
+            status: finalStatus,
+            error: violationText,
+            data: { publisherName: pub.name, verdict: gateEval.verdict },
+          });
+          await this.hookRunner.fire(hooks, "afterRun", {
+            runId,
+            factoryName,
+            status: finalStatus,
+            error: violationText,
           });
           opts.onEvent?.({
             type: "run:finished",
@@ -474,6 +636,13 @@ export class WorkflowEngine {
         totalCostUsd,
       });
 
+      await this.hookRunner.fire(hooks, "afterRun", {
+        runId,
+        factoryName,
+        status: "SUCCEEDED",
+        data: { totalCostUsd, gateVerdict: overallVerdict },
+      });
+
       opts.onEvent?.({
         type: "run:finished",
         runId,
@@ -484,15 +653,33 @@ export class WorkflowEngine {
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       const isBudget = abortController.signal.aborted;
+      const status = isBudget ? "BUDGET_EXCEEDED" : "FAILED";
       this.store.updateRun(runId, {
-        status: isBudget ? "BUDGET_EXCEEDED" : "FAILED",
+        status,
         finishedAt: new Date().toISOString(),
         errorMessage: msg,
       });
+      await this.hookRunner
+        .fire(hooks, "onFailure", {
+          runId,
+          factoryName,
+          status,
+          error: msg,
+        })
+        .catch(() => undefined);
+      await this.hookRunner
+        .fire(hooks, "afterRun", {
+          runId,
+          factoryName,
+          status,
+          error: msg,
+        })
+        .catch(() => undefined);
       opts.onEvent?.({ type: "run:finished", runId, message: `Run failed: ${msg}` });
       return this.buildSummary(runId, artifactMap, "SKIPPED");
     } finally {
       if (durationTimer) clearTimeout(durationTimer);
+      if (proxy) await proxy.stop().catch(() => undefined);
     }
   }
 
@@ -506,6 +693,7 @@ export class WorkflowEngine {
     retryFeedback: string | undefined,
     signal: AbortSignal,
     opts: RunOptions,
+    proxy?: LlmCredentialProxy,
   ): Promise<number> {
     const sandboxCfg = ir.factory.config.sandboxes[step.sandbox];
     if (!sandboxCfg) {
@@ -544,6 +732,8 @@ export class WorkflowEngine {
     });
 
     try {
+      const proxyBefore = proxy?.getStats();
+      const proxyEnv = proxy ? proxy.getSandboxEnv() : {};
       const timeoutMs = step.timeout ? parseDurationMs(step.timeout) : undefined;
       const execResult = await sandboxDriver.exec({
         handle,
@@ -553,6 +743,7 @@ export class WorkflowEngine {
         outputDir,
         env: {
           ...sandboxCfg.env,
+          ...proxyEnv,
           FACTORY_RUN_ID: runId,
           FACTORY_STEP_ID: step.id,
           FACTORY_ITERATION: String(iteration),
@@ -633,13 +824,40 @@ export class WorkflowEngine {
         artifactMap[`${step.id}.${k}`] = ref;
       }
 
+      // Optional warm microVM/Sandbox snapshot hook if driver advertises sandbox.snapshot
+      if (
+        sandboxDriver.snapshot &&
+        sandboxDriver.handshake.capabilities.includes("sandbox.snapshot")
+      ) {
+        try {
+          const snapRef = await sandboxDriver.snapshot(handle);
+          outputs["__snapshot"] = snapRef;
+          artifactMap[`${step.id}.__snapshot`] = snapRef;
+        } catch {
+          // Best-effort snapshot capture; do not fail a succeeded work step
+        }
+      }
+
       const uniqueOutputRefs = Array.from(
         new Map(Object.values(outputs).map((r) => [r.digest, r])).values(),
       );
 
+      const proxyAfter = proxy?.getStats();
+      const proxyRequests =
+        proxyAfter && proxyBefore ? proxyAfter.requestCount - proxyBefore.requestCount : 0;
+      const proxyMetered =
+        Boolean(proxy) &&
+        (proxyRequests > 0 || Boolean(ir.factory.config.workflow.budget?.enforceProxyMetering));
+      const proxyInputTokens =
+        proxyAfter && proxyBefore ? proxyAfter.inputTokens - proxyBefore.inputTokens : 0;
+      const proxyOutputTokens =
+        proxyAfter && proxyBefore ? proxyAfter.outputTokens - proxyBefore.outputTokens : 0;
+      const proxyCostUsd =
+        proxyAfter && proxyBefore ? proxyAfter.totalCostUsd - proxyBefore.totalCostUsd : 0;
+
       const trace: ExecutionTrace = {
         workerId: step.worker,
-        model: traceMeta?.model,
+        model: (proxyMetered ? proxyAfter?.lastModel : undefined) ?? traceMeta?.model,
         promptHash: traceMeta?.promptHash,
         toolCalls: traceMeta?.toolCalls,
         exitCode: execResult.exitCode,
@@ -649,10 +867,10 @@ export class WorkflowEngine {
 
       const usage: UsageMetrics = {
         durationMs: execResult.durationMs,
-        inputTokens: traceMeta?.inputTokens,
-        outputTokens: traceMeta?.outputTokens,
-        costUsd: traceMeta?.costUsd ?? 0,
-        metering: "worker-reported",
+        inputTokens: proxyMetered ? proxyInputTokens : traceMeta?.inputTokens,
+        outputTokens: proxyMetered ? proxyOutputTokens : traceMeta?.outputTokens,
+        costUsd: proxyMetered ? proxyCostUsd : (traceMeta?.costUsd ?? 0),
+        metering: proxyMetered ? "control-plane-proxy" : "worker-reported",
       };
 
       const finishedAt = new Date().toISOString();
@@ -692,7 +910,7 @@ export class WorkflowEngine {
           inputTokens: usage.inputTokens,
           outputTokens: usage.outputTokens,
           costUsd: usage.costUsd,
-          metering: "worker-reported",
+          metering: usage.metering,
         },
       });
       this.store.recordAttestation(agentAtt);
@@ -955,17 +1173,35 @@ export class WorkflowEngine {
     }
   }
 
-  private failBudget(
+  private async failBudget(
     runId: string,
+    factoryName: string,
+    hooks: CanonicalIR["factory"]["config"]["hooks"],
     artifactMap: Record<string, ArtifactRef>,
     message: string,
     opts: RunOptions,
-  ): RunSummary {
+  ): Promise<RunSummary> {
     this.store.updateRun(runId, {
       status: "BUDGET_EXCEEDED",
       finishedAt: new Date().toISOString(),
       errorMessage: message,
     });
+    await this.hookRunner
+      .fire(hooks, "onFailure", {
+        runId,
+        factoryName,
+        status: "BUDGET_EXCEEDED",
+        error: message,
+      })
+      .catch(() => undefined);
+    await this.hookRunner
+      .fire(hooks, "afterRun", {
+        runId,
+        factoryName,
+        status: "BUDGET_EXCEEDED",
+        error: message,
+      })
+      .catch(() => undefined);
     opts.onEvent?.({ type: "run:finished", runId, message });
     return this.buildSummary(runId, artifactMap, "SKIPPED");
   }

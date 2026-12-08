@@ -13,8 +13,10 @@
     "@open-factory/pack": "0.1.0",
     "@open-factory/publisher-github-pr": "0.1.0",
     "@open-factory/sandbox-docker": "0.1.0",
+    "@open-factory/sandbox-firecracker": "0.1.0",
     "@open-factory/spec": "0.1.0",
     "@open-factory/verifier-testcontainers": "0.1.0",
-    "@open-factory/worker-oci": "0.1.0"
+    "@open-factory/worker-oci": "0.1.0",
+    "@open-factory/worker-slack-approval": "0.1.0"
   }
 }

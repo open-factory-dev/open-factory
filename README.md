@@ -9,7 +9,7 @@
 [![CI](https://github.com/open-factory-dev/open-factory/actions/workflows/ci.yml/badge.svg)](https://github.com/open-factory-dev/open-factory/actions/workflows/ci.yml)
 [![Node.js](https://img.shields.io/badge/node-%3E%3D22.0.0-brightgreen.svg)](https://nodejs.org/)
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.7-3178c6.svg)](https://www.typescriptlang.org/)
-[![Status](https://img.shields.io/badge/status-v0.1%20alpha-orange.svg)](#roadmap)
+[![Status](https://img.shields.io/badge/status-v0.5%20alpha-blue.svg)](#roadmap)
 
 [⚡ Quickstart](#-quickstart) • [🧠 Mental Model](#-30-second-mental-model) • [🤖 Supported Agents](#-supported-coding-agents) • [🔌 Plugins](#-starter-plugins) • [🛠️ Write a Plugin](#-how-to-add-plugins) • [💻 CLI Reference](#-cli-reference) • [📖 Glossary](./GLOSSARY.md)
 
@@ -148,12 +148,14 @@ Every integration lives behind a narrow **Service Provider Interface (SPI)** def
 | Package | SPI Contract | Driver / Binary Name | What It Does |
 | :--- | :--- | :--- | :--- |
 | [`@open-factory/sandbox-docker`](./plugins/sandbox-docker) | `SandboxDriver` | `docker`, `local` | Hardened rootless Docker (`--network=none`, `--cap-drop=ALL`, `--security-opt=no-new-privileges`, `--read-only`, `--user uid:gid`, RO/RW mounts) + fast local dev driver resolving `PATH` binaries and scripts |
+| [`@open-factory/sandbox-firecracker`](./plugins/sandbox-firecracker) | `SandboxDriver` | `firecracker` | Hardware-virtualized KVM microVM driver speaking Firecracker's Unix socket API with `sandbox.snapshot` warm-snapshot capture |
 | [`@open-factory/worker-oci`](./plugins/worker-oci) | Worker OCI Contract | `/factory/{in,out,trace.json}` | Zero-SDK container filesystem contract & trace schema validator |
 | [`@open-factory/worker-coding-agent`](./plugins/worker-coding-agent) | Worker CLI | `open-factory-coding-agent` | Multi-harness coding & read-only planning worker (`claude`, `codex`, `gemini`, `command`) exporting unified `changes.patch` or `plan.md` + `trace.json` |
+| [`@open-factory/worker-slack-approval`](./plugins/worker-slack-approval) | `WorkerDriver` | `slack-approval` | Async Slack Block Kit approval worker (Incoming Webhook or Bot API `chat.postMessage`) pausing runs at zero compute with single-use resume tokens |
 | [`@open-factory/verifier-testcontainers`](./plugins/verifier-testcontainers) | `VerifierDriver` | `testcontainers` | Out-of-band grading harness: clones `repo.bundle` separately, applies `changes.patch`, runs optional `setupCommand`, executes unseen holdout tests, and sanitizes failure feedback |
 | [`@open-factory/gate-opa-wasm`](./plugins/gate-opa-wasm) | `GateEvaluator` | `opa-wasm` | Pure sub-millisecond WebAssembly OPA evaluator (`@open-policy-agent/opa-wasm`) with `sha256` caching and fail-closed verdicts |
 | [`@open-factory/publisher-github-pr`](./plugins/publisher-github-pr) | `PublisherDriver` | `github-pr` | Opens live GitHub PRs via authenticated **`gh` CLI** (or `GITHUB_TOKEN` REST API), pushing branches from an isolated temp clone so your working tree is never touched; defaults to inspectable dry-run markdown + `.patch` |
-| Built-in CLI & Core adapters | `WorkerDriver`, `GateEvaluator` | `manual-approval`, `builtin` | Zero-cost CLI pause/resume approval worker + declarative YAML rule gate evaluator |
+| Built-in CLI & Core adapters | `WorkerDriver`, `GateEvaluator`, `ArtifactRouter` | `manual-approval`, `builtin`, `S3ArtifactRouter` | Zero-cost CLI pause/resume approval worker, declarative YAML rule gate evaluator, and zero-dependency AWS SigV4 S3/MinIO/R2 CAS |
 
 ---
 
@@ -212,12 +214,35 @@ spec:
     - https://factory.oss/eval-summary/v1
 ```
 
-### 4. Implement a New SPI Driver (TypeScript)
-To add a brand-new `SandboxDriver` (e.g., Firecracker/E2B), `PublisherDriver` (e.g., ArgoCD/npm), `VerifierDriver`, `GateEvaluator`, or `TriggerAdapter`:
+### 4. Add Workflow Lifecycle Hooks (`config.hooks:`)
+Attach shell commands (`run:`) or HTTP `webhook:` notifications across **8 harness-agnostic Control Plane lifecycle events** (`beforeRun`, `afterRun`, `beforeStep`, `afterStep`, `onRetry`, `onAwaitingHuman`, `onGateDeny`, `onFailure`). Hooks merge **additively** across `extends:` so downstream repos cannot drop org audit hooks:
 
-1. Create a workspace package under `plugins/<name>/` depending on `@open-factory/spec`.
-2. Implement the narrow interface from [`packages/spec/src/spi.ts`](./packages/spec/src/spi.ts) (declaring `handshake: { spiVersion, name, capabilities }`).
-3. Register the driver in `WorkflowEngine`'s `plugins` map (or `GateBroker.registerEvaluator(...)`). *(Dynamic out-of-process gRPC/JSON-RPC plugin loading via YAML is scheduled for v0.5.)*
+```yaml
+config:
+  hooks:
+    beforeStep:
+      - name: guard-prod-step
+        matchSteps: [implement]
+        run: ["./scripts/pre-step-check.sh"]
+        continueOnError: false          # non-zero exit blocks the step fail-closed
+    onAwaitingHuman:
+      - name: notify-slack
+        webhook: https://hooks.slack.com/services/...
+```
+
+### 5. Load Out-of-Process Polyglot Plugins (`config.plugins:`) or Implement a TypeScript SPI
+Write a `SandboxDriver`, `WorkerDriver`, `VerifierDriver`, `GateEvaluator`, or `PublisherDriver` in **any language** (Go, Rust, Python, Node) speaking newline-delimited **JSON-RPC 2.0 over stdio** and register it directly in `factory.yaml`:
+
+```yaml
+config:
+  plugins:
+    - kind: publisher
+      name: jira-release
+      transport: stdio-jsonrpc
+      command: ["./plugins/jira-publisher-bin"]
+```
+
+Or implement a TypeScript plugin directly under `plugins/<name>/` against the narrow SPI interfaces in [`packages/spec/src/spi.ts`](./packages/spec/src/spi.ts).
 
 ---
 
@@ -252,14 +277,14 @@ Run via `npm run factory -- <command>` (or globally after `npm link -w packages/
 | :--- | :--- |
 | `factory validate -f <factory.yaml> [--gates <dir>]` | Resolve `extends:`, validate workflow graph, print Canonical IR summary |
 | `factory lock -f <factory.yaml> [-o factory.lock]` | Pin all pack, sandbox, worker, and holdout refs to `sha256` digests |
-| `factory run -f <factory.yaml> (-t <task.json> \| --prompt "<text>" \| --issue <num>) [--repo <dir>] [--frozen-lockfile]` | Execute workflow end-to-end with SQLite persistence, Ledger signing, Gates, and Publishing |
-| `factory resume <runId> --token <token> [--approve \| --reject]` | Resume a zero-cost `AWAITING_HUMAN` run |
-| `factory replay <runId> --from <stepId> [--workspace <dir>]` | Clone upstream checkpoints and replay from `<stepId>` reusing cached CAS artifacts |
-| `factory inspect <runId>` | Inspect steps, verify every Ed25519 Ledger attestation signature, view Gate decisions & publications |
+| `factory run -f <factory.yaml> (-t <task.json> \| --prompt "<text>" \| --issue <num>) [--repo <dir>] [--proxy] [--s3-bucket <name>] [--frozen-lockfile]` | Execute workflow end-to-end with SQLite persistence, optional Control Plane LLM & Credential Proxy (`--proxy`), S3 CAS, Ledger signing, Gates, Hooks, and Publishing |
+| `factory resume <runId> --token <token> [--approve \| --reject] [--answer "<text>" \| --response <file>]` | Resume a zero-cost `AWAITING_HUMAN` run, optionally persisting structured Q&A answers as immutable CAS artifacts (`answers.json` / `answers.txt`) |
+| `factory replay <runId> --from <stepId> [--workspace <dir>] [--proxy]` | Clone upstream checkpoints and replay from `<stepId>` reusing cached CAS artifacts |
+| `factory inspect <runId> [--export-sigstore <dir>]` | Inspect steps, verify every Ed25519 Ledger attestation signature, view Gate decisions & publications, and optionally export Sigstore v0.3 DSSE bundles |
 | `factory runs` | List recent workflow runs and statuses |
 | `factory pack build -f <factory.yaml> -o <outDir>` | Build an OCI v1.1 Image Layout pack locally |
 | `factory pack push -f <factory.yaml> --to <oci://...>` | Push an OCI v1.1 Factory Pack to GHCR / ECR / Harbor / localhost |
-| `factory pack pull <oci://...> [-o <destDir>]` | Pull an OCI Pack with fail-closed `sha256` layer verification |
+| `factory pack pull <oci://...> [-o <destDir>] [--verify-cosign] [--cosign-key <pub>]` | Pull an OCI Pack with fail-closed `sha256` layer verification and optional Cosign signature verification |
 
 ---
 
@@ -269,8 +294,8 @@ Run via `npm run factory -- <command>` (or globally after `npm link -w packages/
 | Phase | Status | Highlights |
 | :--- | :--- | :--- |
 | **v0.1 — Day-0 Wedge** | ✅ **Complete** | Canonical IR & TS SDK, `extends:` + `factory.lock` + OCI v1.1 packs, SQLite `WorkflowEngine`, bounded loops, replay, zero-cost pause/resume, `sha256` CAS + git snapshotting, Ed25519 `Ledger`, fail-closed `GateBroker` + OPA WASM, hardened Docker & local sandboxes, multi-harness coding/planning agent (`claude`/`codex`/`gemini`/`command`), out-of-band holdout verifier (`setupCommand`), `gh` PR publisher (isolated temp-clone push), GitHub Actions CI |
-| **v0.5 — Team Hardening** | 🚧 **Next** | Control Plane **LLM & Credential Proxy** (zero secrets in sandboxes + hard out-of-band `$USD` kill switch), out-of-process gRPC/JSON-RPC polyglot plugin host, Firecracker microVM + warm `Snapshot`, keyless Sigstore (Fulcio + Rekor) + Cosign pack verification, S3/GCS CAS, Slack / GitHub comment approval workers |
-| **v1.0 — Fleet Control Plane** | 🗓️ **Planned** | Stateless Kubernetes Control Plane + PostgreSQL (`SKIP LOCKED`), Event `Trigger` Gateway (webhooks for Confluence/GitHub/Jira/Renovate/Datadog), ArgoCD / Flux canary `Publishers`, Fleet `Catalog` Index + Backstage/Kratix `CatalogSink` |
+| **v0.5 — Team Hardening** | ✅ **Complete** | Control Plane **LLM & Credential Proxy** (zero raw API keys in sandboxes + authoritative out-of-band token/USD metering & hard HTTP 429 kill switch), **Out-of-Process JSON-RPC 2.0 Polyglot Plugin Host** (`config.plugins:`), **Workflow Lifecycle Hooks** (`config.hooks:` across 8 events), zero-dependency **S3-Compatible Remote CAS** (AWS SigV4), **Sigstore v0.3 DSSE** attestation bundle export + **Cosign** pack verification, **Slack Approval Worker** (`slack-approval`) + human Q&A resume payloads (`--answer` / `--response`), and **Firecracker microVM** Sandbox driver + warm `snapshot()` support |
+| **v1.0 — Fleet Control Plane** | 🗓️ **Next** | Stateless Kubernetes Control Plane + PostgreSQL (`SKIP LOCKED`), Event `Trigger` Gateway (webhooks for Confluence/GitHub/Jira/Renovate/Datadog), ArgoCD / Flux canary `Publishers`, Fleet `Catalog` Index + Backstage/Kratix `CatalogSink` |
 
 ---
 
@@ -282,13 +307,15 @@ open-factory/
 ├── packages/
 │   ├── spec/        # Canonical IR Zod schemas, in-toto/SLSA predicates, SPI contracts
 │   ├── pack/        # YAML loader, extends: resolver, policy-safe merge, factory.lock, OCI v1.1 push/pull
-│   ├── core/        # Control Plane: SQLite store, sha256 CAS, git snapshotter, Ed25519 Ledger, GateBroker, WorkflowEngine
+│   ├── core/        # Control Plane: SQLite store, Local+S3 CAS, LLM Proxy, JSON-RPC Plugin Host, HookRunner, Ed25519+Sigstore DSSE Ledger, GateBroker, WorkflowEngine
 │   ├── sdk/         # Typed factory.ts authoring SDK
 │   └── cli/         # `factory` CLI entrypoint
 ├── plugins/
 │   ├── sandbox-docker/            # Hardened Docker (--network=none, --cap-drop=ALL, --user) & local SandboxDriver
+│   ├── sandbox-firecracker/       # Firecracker microVM SandboxDriver (Unix socket API + warm snapshots)
 │   ├── worker-oci/                # /factory/{in,out,trace.json} OCI Worker contract
 │   ├── worker-coding-agent/       # Multi-harness coding & planning Worker (claude, codex, gemini, command)
+│   ├── worker-slack-approval/     # Async Slack Block Kit approval Worker (webhook + Bot API)
 │   ├── verifier-testcontainers/   # Out-of-band holdout Verifier (git-patch test suites, setupCommand, sanitized feedback)
 │   ├── gate-opa-wasm/             # Pure WebAssembly OPA GateEvaluator (@open-policy-agent/opa-wasm)
 │   └── publisher-github-pr/       # GitHub PR Publisher (gh CLI, REST API, isolated temp-clone push, dry-run diff bundle)

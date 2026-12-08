@@ -1,8 +1,12 @@
+import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { promisify } from "node:util";
 import type { Digest } from "@open-factory/spec";
+
+const execFileAsync = promisify(execFile);
 
 export const OCI_MEDIA_TYPES = {
   IMAGE_MANIFEST: "application/vnd.oci.image.manifest.v1+json",
@@ -418,4 +422,44 @@ export async function pullOciPack(
     factoryPath,
     extractedFiles,
   };
+}
+
+export interface CosignVerifyOptions {
+  publicKeyPath?: string;
+  certificateIdentityRegexp?: string;
+  certificateOidcIssuer?: string;
+}
+
+export function buildCosignVerifyArgs(ociRef: string, opts: CosignVerifyOptions = {}): string[] {
+  const imageRef = ociRef.startsWith("oci://") ? ociRef.slice("oci://".length) : ociRef;
+  const args = ["verify"];
+  if (opts.publicKeyPath) {
+    args.push("--key", opts.publicKeyPath);
+  } else {
+    if (opts.certificateIdentityRegexp) {
+      args.push("--certificate-identity-regexp", opts.certificateIdentityRegexp);
+    }
+    if (opts.certificateOidcIssuer) {
+      args.push("--certificate-oidc-issuer", opts.certificateOidcIssuer);
+    }
+  }
+  args.push(imageRef);
+  return args;
+}
+
+/**
+ * Verifies an OCI Factory Pack signature via Cosign (keyless OIDC or static public key).
+ */
+export async function verifyPackCosignSignature(
+  ociRef: string,
+  opts: CosignVerifyOptions = {},
+): Promise<{ verified: boolean; output: string }> {
+  const args = buildCosignVerifyArgs(ociRef, opts);
+  try {
+    const { stdout, stderr } = await execFileAsync("cosign", args, { timeout: 15000 });
+    return { verified: true, output: stdout || stderr };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return { verified: false, output: msg };
+  }
 }

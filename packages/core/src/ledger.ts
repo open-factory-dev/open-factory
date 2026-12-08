@@ -23,6 +23,7 @@ import {
   type SlsaProvenancePredicate,
   type VulnSummaryPredicate,
 } from "@open-factory/spec";
+import { toSigstoreBundle, type SigstoreBundleV03 } from "./sigstore.js";
 
 function canonicalize(value: unknown): string {
   if (value === null || typeof value !== "object") {
@@ -97,6 +98,14 @@ export class LedgerSigner {
     const payload = Buffer.from(canonicalize(attestation.statement), "utf8");
     const sig = Buffer.from(attestation.signature, "base64");
     return cryptoVerify(null, payload, this.publicKey, sig);
+  }
+
+  exportSigstoreBundle(attestation: SignedAttestation): SigstoreBundleV03 {
+    return toSigstoreBundle(attestation, this.privateKey);
+  }
+
+  getPublicKey(): KeyObject {
+    return this.publicKey;
   }
 
   private artifactsToSubjects(artifacts: ArtifactRef[]): InTotoSubject[] {
