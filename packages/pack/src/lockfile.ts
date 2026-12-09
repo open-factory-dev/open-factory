@@ -72,6 +72,8 @@ export function collectLockableRefs(factory: FactoryManifest): Record<string, st
       refs[`holdout:${step.id}`] = step.holdoutSuite;
     } else if (step.kind === "approve") {
       refs[`worker:${step.id}`] = step.worker;
+    } else if (step.kind === "factory") {
+      refs[`factory:${step.id}`] = step.uses;
     }
   }
   return refs;
@@ -218,6 +220,19 @@ export function validateWorkflowGraph(factory: FactoryManifest): string[] {
       } else if (targetIdx >= idx) {
         errors.push(
           `Verify step "${step.id}" must loop to an earlier step ("${step.onFailure.loopTo}")`,
+        );
+      }
+    }
+
+    if (step.kind === "approve" && step.onReject) {
+      const targetIdx = stepIndex.get(step.onReject.loopTo);
+      if (targetIdx === undefined) {
+        errors.push(
+          `Approve step "${step.id}" onReject loops to unknown or later step "${step.onReject.loopTo}"`,
+        );
+      } else if (targetIdx >= idx) {
+        errors.push(
+          `Approve step "${step.id}" onReject must loop to an earlier step ("${step.onReject.loopTo}")`,
         );
       }
     }

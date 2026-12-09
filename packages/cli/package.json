@@ -12,6 +12,7 @@
     "@open-factory/gate-opa-wasm": "0.1.0",
     "@open-factory/pack": "0.1.0",
     "@open-factory/publisher-github-pr": "0.1.0",
+    "@open-factory/publisher-notify": "0.1.0",
     "@open-factory/sandbox-docker": "0.1.0",
     "@open-factory/sandbox-firecracker": "0.1.0",
     "@open-factory/spec": "0.1.0",

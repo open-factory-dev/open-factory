@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
@@ -26,6 +26,7 @@ import {
   type ArtifactRouter,
   type ControlPlanePlugins,
   type EngineEvent,
+  type SubFactoryResolver,
 } from "@open-factory/core";
 import { OpaWasmGateEvaluator } from "@open-factory/gate-opa-wasm";
 import {
@@ -44,10 +45,15 @@ import {
   writeOciPackLayout,
 } from "@open-factory/pack";
 import { GithubPrPublisherDriver } from "@open-factory/publisher-github-pr";
+import { NotifyPublisherDriver } from "@open-factory/publisher-notify";
 import { DockerSandboxDriver, LocalProcessSandboxDriver } from "@open-factory/sandbox-docker";
 import { FirecrackerSandboxDriver } from "@open-factory/sandbox-firecracker";
 import { TestcontainersVerifierDriver } from "@open-factory/verifier-testcontainers";
 import { SlackApprovalWorkerDriver } from "@open-factory/worker-slack-approval";
+import { loadDotEnv } from "./env.js";
+import { runAddCommand, runDoctorCommand, runInitCommand } from "./scaffold.js";
+import { startStudioServer } from "./studio.js";
+import { startWatchDaemon } from "./watch.js";
 
 interface ParsedArgs {
   command: string;
@@ -136,9 +142,64 @@ function createDefaultPlugins(stateDir: string, workspaceRoot: string): ControlP
       ["testcontainers", verifier],
       ["default", verifier],
     ]),
-    publishers: new Map([
+    publishers: new Map<string, import("@open-factory/spec").PublisherDriver>([
       ["github-pr", new GithubPrPublisherDriver(path.join(stateDir, "publications"))],
+      ["notify", new NotifyPublisherDriver({ publicationsDir: path.join(stateDir, "publications") })],
     ]),
+  };
+}
+
+async function resolveOciOrLocalFactoryPath(
+  refOrPath: string,
+  baseDir: string,
+  stateDir: string,
+  authToken?: string,
+  flags: Record<string, string | boolean> = {},
+): Promise<string> {
+  if (refOrPath.startsWith("oci://") || refOrPath.startsWith("oci+http://")) {
+    if (flags["verify-cosign"]) {
+      const verification = await verifyPackCosignSignature(refOrPath, {
+        publicKeyPath: typeof flags["cosign-key"] === "string" ? flags["cosign-key"] : undefined,
+        certificateIdentityRegexp:
+          typeof flags["cert-identity-regexp"] === "string"
+            ? flags["cert-identity-regexp"]
+            : undefined,
+        certificateOidcIssuer:
+          typeof flags["cert-oidc-issuer"] === "string" ? flags["cert-oidc-issuer"] : undefined,
+      });
+      if (!verification.verified) {
+        throw new Error(`Cosign verification failed for ${refOrPath}: ${verification.output}`);
+      }
+    }
+    const key = createHash("sha256").update(refOrPath).digest("hex").slice(0, 16);
+    const destDir = path.join(stateDir, "packs", key);
+    const pulled = await pullOciPack(refOrPath, destDir, authToken);
+    return pulled.factoryPath;
+  }
+  return path.resolve(baseDir, refOrPath);
+}
+
+function createSubFactoryResolver(
+  stateDir: string,
+  authToken?: string,
+  flags: Record<string, string | boolean> = {},
+): SubFactoryResolver {
+  return async (usesRef: string, parentWorkspaceRoot: string) => {
+    const childFactoryPath = await resolveOciOrLocalFactoryPath(
+      usesRef,
+      parentWorkspaceRoot,
+      stateDir,
+      authToken,
+      flags,
+    );
+    const childBaseDir = path.dirname(childFactoryPath);
+    const { factory, gates } = await resolveFactoryWithInheritance(childFactoryPath, {
+      cacheDir: path.join(stateDir, "packs"),
+      authToken,
+    });
+    const lock = await generateLockfile(factory, { baseDir: childBaseDir });
+    const ir = compileToCanonicalIR(factory, gates, lock);
+    return { ir, workspaceRoot: childBaseDir };
   };
 }
 
@@ -201,10 +262,15 @@ function printUsage(): void {
   console.log(`open-factory (v0.5) — OSS Software Factory Framework CLI
 
 Usage:
+  factory init     [dir] [--preset spec-to-pr|bugfix|code-review] [--trigger manual|github-issue-labeled|webhook|cron] [--yes]
+  factory studio   [-f factory.yaml] [--repo <dir>] [--port 4321]   Open local Visual Web Studio in browser
+  factory add      <trigger|step|approve|verifier|gate|hook> [name] [-f factory.yaml] [--yes]
+  factory watch    -f <factory.yaml> [--repo <dir>] [--port 8787] [--prevent-sleep] [--proxy] [--state-dir .factory]
+  factory doctor   Check local runtimes, coding agent CLIs, Docker, gh, Slack, and S3 env
   factory validate -f <factory.yaml> [--gates <dir>]
   factory lock     -f <factory.yaml> [-o <factory.lock>]
-  factory run      -f <factory.yaml> (-t <task.json> | --prompt "<text>" | --issue <num>) [--repo <dir>] [--proxy] [--s3-bucket <name>] [--gates <dir>] [--lock <factory.lock>] [--frozen-lockfile] [--state-dir .factory]
-  factory resume   <runId> --token <resumeToken> [--approve | --reject] [--answer "<text>" | --response <file>] [--proxy] [--state-dir .factory]
+  factory run      [oci://...] [-f <factory.yaml>] (-t <task.json> | --prompt "<text>" | --issue <num>) [--repo <dir>] [--proxy] [--verify-cosign] [--s3-bucket <name>] [--gates <dir>] [--lock <factory.lock>] [--frozen-lockfile] [--state-dir .factory]
+  factory resume   <runId> --token <resumeToken> [--approve | --revise "<feedback>" | --reject] [--answer "<text>" | --response <file>] [--proxy] [--state-dir .factory]
   factory replay   <runId> --from <stepId> [--workspace <dir>] [--proxy] [--state-dir .factory]
   factory inspect  <runId> [--export-sigstore <dir>] [--state-dir .factory]
   factory runs     [--state-dir .factory]
@@ -280,6 +346,18 @@ export async function runCli(argv: string[]): Promise<number> {
     return 0;
   }
 
+  if (command === "init") {
+    return runInitCommand(positionals, flags);
+  }
+
+  if (command === "add") {
+    return runAddCommand(positionals, flags);
+  }
+
+  if (command === "doctor") {
+    return runDoctorCommand();
+  }
+
   const stateDir = path.resolve(
     process.cwd(),
     typeof flags["state-dir"] === "string" ? flags["state-dir"] : ".factory",
@@ -288,6 +366,121 @@ export async function runCli(argv: string[]): Promise<number> {
     typeof flags.token === "string"
       ? flags.token
       : process.env.FACTORY_OCI_TOKEN ?? process.env.GITHUB_TOKEN;
+
+  if (command === "studio") {
+    const file = typeof flags.file === "string" ? flags.file : "factory.yaml";
+    const factoryPath = path.resolve(process.cwd(), file);
+    const repoPath =
+      typeof flags.repo === "string" ? path.resolve(process.cwd(), flags.repo) : undefined;
+    const port = typeof flags.port === "string" ? Number.parseInt(flags.port, 10) : 4321;
+
+    const studio = await startStudioServer({
+      factoryPath,
+      stateDir,
+      defaultRepoPath: repoPath,
+      port,
+      createEngine: (baseDir) =>
+        new WorkflowEngine({
+          stateDir,
+          workspaceRoot: baseDir,
+          cas: createArtifactRouter(stateDir, flags),
+          gateBroker: new GateBroker([
+            new BuiltinGateEvaluator(),
+            new OpaWasmGateEvaluator(baseDir),
+          ]),
+          plugins: createDefaultPlugins(stateDir, baseDir),
+          subFactoryResolver: createSubFactoryResolver(stateDir, authToken, flags),
+        }),
+    });
+
+    console.log(`\n🏭 Open Factory Visual Studio running at ${studio.url}`);
+    console.log(`   Editing: ${factoryPath}`);
+    console.log(`   Press Ctrl+C to stop.\n`);
+
+    if (flags.open && process.platform === "darwin") {
+      execFile("open", [studio.url], () => undefined);
+    }
+
+    await new Promise<void>((resolve) => {
+      const onSig = () => {
+        process.off("SIGINT", onSig);
+        process.off("SIGTERM", onSig);
+        resolve();
+      };
+      process.on("SIGINT", onSig);
+      process.on("SIGTERM", onSig);
+    });
+    await studio.stop();
+    return 0;
+  }
+
+  if (command === "watch") {
+    const file = typeof flags.file === "string" ? flags.file : "factory.yaml";
+    const factoryPath = path.resolve(process.cwd(), file);
+    const baseDir = path.dirname(factoryPath);
+    await loadDotEnv(baseDir);
+    const repoPath =
+      typeof flags.repo === "string" ? path.resolve(process.cwd(), flags.repo) : undefined;
+    const gatesDir =
+      typeof flags.gates === "string" ? path.resolve(process.cwd(), flags.gates) : undefined;
+
+    const { factory, gates } = await resolveFactoryWithInheritance(factoryPath, {
+      gatesDir,
+      cacheDir: path.join(stateDir, "packs"),
+      authToken,
+    });
+    const lockPath = path.join(baseDir, "factory.lock");
+    const lock = existsSync(lockPath)
+      ? await readLockfile(lockPath)
+      : await generateLockfile(factory, { baseDir });
+    const ir = compileToCanonicalIR(factory, gates, lock);
+
+    const plugins = createDefaultPlugins(stateDir, baseDir);
+    const gateBroker = new GateBroker([
+      new BuiltinGateEvaluator(),
+      new OpaWasmGateEvaluator(baseDir),
+    ]);
+    const extRegistry = await attachExternalPlugins(
+      plugins,
+      gateBroker,
+      ir.factory.config.plugins,
+      baseDir,
+    );
+    const engine = new WorkflowEngine({
+      stateDir,
+      workspaceRoot: baseDir,
+      cas: createArtifactRouter(stateDir, flags),
+      gateBroker,
+      plugins,
+      subFactoryResolver: createSubFactoryResolver(stateDir, authToken, flags),
+    });
+
+    const port = typeof flags.port === "string" ? Number.parseInt(flags.port, 10) : undefined;
+    const daemon = await startWatchDaemon({
+      ir,
+      engine,
+      repoPath,
+      enableProxy: Boolean(flags.proxy),
+      port,
+      preventSleep: Boolean(flags["prevent-sleep"]),
+    });
+
+    console.log(`[watch] Watching "${ir.factory.metadata.name}". Press Ctrl+C to stop.`);
+    await new Promise<void>((resolve) => {
+      const onSig = () => {
+        process.off("SIGINT", onSig);
+        process.off("SIGTERM", onSig);
+        resolve();
+      };
+      process.on("SIGINT", onSig);
+      process.on("SIGTERM", onSig);
+    });
+
+    await daemon.stop();
+    await extRegistry?.closeAll().catch(() => undefined);
+    engine.store.close();
+    return 0;
+  }
 
   if (command === "pack") {
     const sub = positionals[0];
@@ -420,7 +613,12 @@ export async function runCli(argv: string[]): Promise<number> {
   }
 
   if (command === "run") {
-    const file = typeof flags.file === "string" ? flags.file : "factory.yaml";
+    const ociPositional =
+      positionals[0] &&
+      (positionals[0].startsWith("oci://") || positionals[0].startsWith("oci+http://"))
+        ? positionals[0]
+        : undefined;
+    const rawFile = ociPositional ?? (typeof flags.file === "string" ? flags.file : "factory.yaml");
     const repoPath =
       typeof flags.repo === "string" ? path.resolve(process.cwd(), flags.repo) : undefined;
 
@@ -432,8 +630,15 @@ export async function runCli(argv: string[]): Promise<number> {
       return 1;
     }
 
-    const factoryPath = path.resolve(process.cwd(), file);
+    const factoryPath = await resolveOciOrLocalFactoryPath(
+      rawFile,
+      process.cwd(),
+      stateDir,
+      authToken,
+      flags,
+    );
     const baseDir = path.dirname(factoryPath);
+    await loadDotEnv(baseDir);
     const gatesDir =
       typeof flags.gates === "string" ? path.resolve(process.cwd(), flags.gates) : undefined;
 
@@ -482,6 +687,7 @@ export async function runCli(argv: string[]): Promise<number> {
       cas: createArtifactRouter(stateDir, flags),
       gateBroker,
       plugins,
+      subFactoryResolver: createSubFactoryResolver(stateDir, authToken, flags),
     });
 
     try {
@@ -528,6 +734,7 @@ export async function runCli(argv: string[]): Promise<number> {
       typeof flags.workspace === "string"
         ? path.resolve(process.cwd(), flags.workspace)
         : process.cwd();
+    await loadDotEnv(workspaceRoot);
 
     let responsePayload: Record<string, unknown> | string | undefined;
     if (typeof flags.response === "string") {
@@ -552,6 +759,7 @@ export async function runCli(argv: string[]): Promise<number> {
       cas: createArtifactRouter(stateDir, flags),
       gateBroker,
       plugins,
+      subFactoryResolver: createSubFactoryResolver(stateDir, authToken, flags),
     });
 
     let extRegistry: LoadedExternalPlugins | undefined;
@@ -565,17 +773,30 @@ export async function runCli(argv: string[]): Promise<number> {
           workspaceRoot,
         );
       }
+      const reviseFeedback =
+        typeof flags.revise === "string"
+          ? flags.revise
+          : flags.revise === true
+            ? (typeof flags.answer === "string" ? flags.answer : "Human requested revisions")
+            : undefined;
       const summary = await engine.resume(runId, token, approved, {
         onEvent: printEvent,
         enableProxy: Boolean(flags.proxy),
         responsePayload,
+        revise: Boolean(flags.revise),
+        feedback: reviseFeedback,
       });
       console.log(`\nResumed Run ${summary.run.id}: ${summary.run.status}`);
       console.log(`  Gate Verdict:        ${summary.gateVerdict}`);
+      if (summary.run.status === "AWAITING_HUMAN" && summary.run.resumeToken) {
+        console.log(
+          `  Resume Command:      factory resume ${summary.run.id} --token ${summary.run.resumeToken} --approve`,
+        );
+      }
       for (const pub of summary.publications) {
         console.log(`  Published (${pub.publisherName}): ${pub.url ?? pub.publishId}`);
       }
-      return summary.run.status === "SUCCEEDED" ? 0 : 1;
+      return summary.run.status === "SUCCEEDED" || summary.run.status === "AWAITING_HUMAN" ? 0 : 1;
     } finally {
       await extRegistry?.closeAll().catch(() => undefined);
       engine.store.close();
@@ -594,6 +815,7 @@ export async function runCli(argv: string[]): Promise<number> {
       typeof flags.workspace === "string"
         ? path.resolve(process.cwd(), flags.workspace)
         : process.cwd();
+    await loadDotEnv(workspaceRoot);
 
     const plugins = createDefaultPlugins(stateDir, workspaceRoot);
     const gateBroker = new GateBroker([
@@ -606,6 +828,7 @@ export async function runCli(argv: string[]): Promise<number> {
       cas: createArtifactRouter(stateDir, flags),
       gateBroker,
       plugins,
+      subFactoryResolver: createSubFactoryResolver(stateDir, authToken, flags),
     });
 
     let extRegistry: LoadedExternalPlugins | undefined;

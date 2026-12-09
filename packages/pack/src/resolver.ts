@@ -107,6 +107,15 @@ export async function resolveFactoryWithInheritance(
               holdoutSuite: path.relative(localDir, path.resolve(parentDir, step.holdoutSuite)),
             };
           }
+          if (
+            step.kind === "factory" &&
+            (step.uses.startsWith("./") || step.uses.startsWith("../"))
+          ) {
+            return {
+              ...step,
+              uses: path.relative(localDir, path.resolve(parentDir, step.uses)),
+            };
+          }
           return step;
         }),
       },

@@ -1,6 +1,6 @@
 import { readFile, readdir } from "node:fs/promises";
 import path from "node:path";
-import { parse as parseYaml } from "yaml";
+import { parse as parseYaml, stringify as stringifyYamlLib } from "yaml";
 import {
   FactoryManifestSchema,
   GateManifestSchema,
@@ -50,6 +50,10 @@ export async function loadGatesFromDir(dirPath: string): Promise<GateManifest[]>
     gates.push(await loadGateFile(path.join(dirPath, file)));
   }
   return gates;
+}
+
+export function stringifyYaml(doc: unknown): string {
+  return stringifyYamlLib(doc, { lineWidth: 100, indent: 2 });
 }
 
 export async function loadTaskFile(filePath: string): Promise<Task> {

@@ -13,6 +13,8 @@ const argv = process.argv.slice(2);
 let mode: AgentMode | undefined;
 let agent: AgentBackend | undefined;
 let model: string | undefined;
+let promptFile: string | undefined;
+let outputFile: string | undefined;
 
 for (let i = 0; i < argv.length; i++) {
   const arg = argv[i];
@@ -22,11 +24,15 @@ for (let i = 0; i < argv.length; i++) {
     agent = argv[++i] as AgentBackend;
   } else if (arg === "--model" && argv[i + 1]) {
     model = argv[++i];
+  } else if (arg === "--prompt-file" && argv[i + 1]) {
+    promptFile = argv[++i];
+  } else if (arg === "--output" && argv[i + 1]) {
+    outputFile = argv[++i];
   }
 }
 
 try {
-  await runCodingAgentWorker({ inputDir, outputDir, mode, agent, model });
+  await runCodingAgentWorker({ inputDir, outputDir, mode, agent, model, promptFile, outputFile });
 } catch (err) {
   console.error(err instanceof Error ? err.message : String(err));
   process.exit(1);

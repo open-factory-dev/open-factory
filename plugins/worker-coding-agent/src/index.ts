@@ -1,7 +1,7 @@
 import { execFile, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -10,7 +10,134 @@ import type { Digest, Task } from "@open-factory/spec";
 const execFileAsync = promisify(execFile);
 
 export type AgentBackend = "claude" | "codex" | "gemini" | "command";
-export type AgentMode = "implement" | "plan";
+export type AgentMode = "spec" | "plan" | "implement" | "review" | "custom";
+
+export function isReadOnlyMode(mode: AgentMode): boolean {
+  return mode !== "implement";
+}
+
+export function defaultOutputFileForMode(mode: AgentMode): string {
+  switch (mode) {
+    case "spec":
+      return "spec.md";
+    case "plan":
+      return "plan.md";
+    case "review":
+      return "review.md";
+    case "custom":
+      return "output.md";
+    case "implement":
+      return "changes.patch";
+  }
+}
+
+export interface UpstreamContext {
+  spec?: string;
+  plan?: string;
+  answers?: string;
+  feedback?: string;
+  extraArtifacts: Record<string, string>;
+}
+
+function appendUpstreamContext(parts: string[], ctx?: UpstreamContext): void {
+  if (!ctx) return;
+  if (ctx.spec?.trim()) {
+    parts.push("", "## Upstream Specification (spec.md)", ctx.spec.trim());
+  }
+  if (ctx.answers?.trim()) {
+    parts.push("", "## Human Clarifications / Answers", ctx.answers.trim());
+  }
+  if (ctx.plan?.trim()) {
+    parts.push("", "## Approved Implementation Plan (plan.md)", ctx.plan.trim());
+  }
+  for (const [name, content] of Object.entries(ctx.extraArtifacts)) {
+    if (content.trim()) {
+      parts.push("", `## Upstream Artifact (${name})`, content.trim());
+    }
+  }
+}
+
+export function buildSpecPrompt(
+  task: Task,
+  iteration = 1,
+  ctx?: UpstreamContext,
+  customInstructions?: string,
+): string {
+  const parts: string[] = [
+    `You are a read-only product & engineering spec writer inside an isolated Software Factory sandbox (attempt #${iteration}).`,
+    ``,
+    `## Task / Requirement`,
+    `Title: ${task.title}`,
+    task.description ? `Description: ${task.description}` : "",
+    Object.keys(task.payload).length > 0 ? `Payload:\n${JSON.stringify(task.payload, null, 2)}` : "",
+  ];
+  appendUpstreamContext(parts, ctx);
+  parts.push(
+    ``,
+    `## Instructions`,
+    customInstructions?.trim() ||
+      [
+        `- Inspect the repository (if present) in read-only mode; do NOT modify any files.`,
+        `- Write a clear, concise Markdown specification covering:`,
+        `  1. Problem statement & goals`,
+        `  2. Functional requirements & acceptance criteria`,
+        `  3. Edge cases & non-goals`,
+        `  4. Open clarifying questions for a human reviewer (bulleted list, or "None" if unambiguous)`,
+        `- Output ONLY the Markdown specification.`,
+      ].join("\n"),
+  );
+  return parts.filter((line) => line !== "").join("\n");
+}
+
+export function buildReviewPrompt(
+  task: Task,
+  iteration = 1,
+  ctx?: UpstreamContext,
+  customInstructions?: string,
+): string {
+  const parts: string[] = [
+    `You are a read-only code & security reviewer inside an isolated Software Factory sandbox (attempt #${iteration}).`,
+    ``,
+    `## Task`,
+    `Title: ${task.title}`,
+    task.description ? `Description: ${task.description}` : "",
+  ];
+  appendUpstreamContext(parts, ctx);
+  parts.push(
+    ``,
+    `## Instructions`,
+    customInstructions?.trim() ||
+      [
+        `- Inspect the repository and any upstream changes/plans in read-only mode; do NOT modify files.`,
+        `- Produce a concise Markdown review covering: correctness, security issues, missing tests, and suggested improvements.`,
+        `- Output ONLY the Markdown review.`,
+      ].join("\n"),
+  );
+  return parts.filter((line) => line !== "").join("\n");
+}
+
+export function buildCustomPrompt(
+  task: Task,
+  iteration = 1,
+  ctx?: UpstreamContext,
+  customInstructions?: string,
+): string {
+  const parts: string[] = [
+    `You are a read-only AI worker inside an isolated Software Factory sandbox (attempt #${iteration}).`,
+    ``,
+    `## Task`,
+    `Title: ${task.title}`,
+    task.description ? `Description: ${task.description}` : "",
+    Object.keys(task.payload).length > 0 ? `Payload:\n${JSON.stringify(task.payload, null, 2)}` : "",
+  ];
+  appendUpstreamContext(parts, ctx);
+  parts.push(
+    ``,
+    `## Instructions`,
+    customInstructions?.trim() || "Analyze the task and upstream inputs in read-only mode and output a concise Markdown artifact.",
+  );
+  return parts.filter((line) => line !== "").join("\n");
+}
 
 export interface AgentRunMetrics {
   agent: AgentBackend;
@@ -23,8 +150,13 @@ export interface AgentRunMetrics {
   changedFiles: string[];
 }
 
-export function buildPlannerPrompt(task: Task, iteration = 1): string {
-  return [
+export function buildPlannerPrompt(
+  task: Task,
+  iteration = 1,
+  ctx?: UpstreamContext,
+  customInstructions?: string,
+): string {
+  const parts: string[] = [
     `You are a read-only planning worker inside an isolated Software Factory sandbox (attempt #${iteration}).`,
     ``,
     `## Task`,
@@ -33,18 +165,23 @@ export function buildPlannerPrompt(task: Task, iteration = 1): string {
     Object.keys(task.payload).length > 0
       ? `Payload:\n${JSON.stringify(task.payload, null, 2)}`
       : "",
+  ];
+  appendUpstreamContext(parts, ctx);
+  parts.push(
     ``,
     `## Instructions`,
-    `- Inspect the repository files (read-only; do NOT modify any files).`,
-    `- Produce a concise, actionable Markdown implementation plan covering:`,
-    `  1. Root cause / goal summary`,
-    `  2. Exact files and functions to modify`,
-    `  3. Edge cases to handle`,
-    `  4. Verification / test strategy`,
-    `- Output ONLY the Markdown plan.`,
-  ]
-    .filter((line) => line !== "")
-    .join("\n");
+    customInstructions?.trim() ||
+      [
+        `- Inspect the repository files (read-only; do NOT modify any files).`,
+        `- Produce a concise, actionable Markdown implementation plan covering:`,
+        `  1. Root cause / goal summary`,
+        `  2. Exact files and functions to modify`,
+        `  3. Edge cases to handle`,
+        `  4. Verification / test strategy`,
+        `- Output ONLY the Markdown plan.`,
+      ].join("\n"),
+  );
+  return parts.filter((line) => line !== "").join("\n");
 }
 
 export function buildAgentPrompt(
@@ -52,6 +189,8 @@ export function buildAgentPrompt(
   feedback?: string,
   iteration = 1,
   approvedPlan?: string,
+  ctx?: UpstreamContext,
+  customInstructions?: string,
 ): string {
   const parts: string[] = [
     `You are an autonomous coding worker inside an isolated Software Factory sandbox (attempt #${iteration}).`,
@@ -64,22 +203,33 @@ export function buildAgentPrompt(
       : "",
   ];
 
-  if (approvedPlan && approvedPlan.trim().length > 0) {
+  if (ctx?.spec?.trim()) {
+    parts.push("", "## Specification (spec.md)", ctx.spec.trim());
+  }
+  if (ctx?.answers?.trim()) {
+    parts.push("", "## Human Clarifications / Answers", ctx.answers.trim());
+  }
+
+  const effectivePlan = approvedPlan ?? ctx?.plan;
+  if (effectivePlan && effectivePlan.trim().length > 0) {
     parts.push(
       ``,
       `## Approved Implementation Plan`,
       `Follow this plan produced by the upstream planning step:`,
-      approvedPlan.trim(),
+      effectivePlan.trim(),
     );
   }
 
   parts.push(
     ``,
     `## Rules`,
-    `- Edit the files in the current git repository workspace directly.`,
-    `- Keep changes minimal, clean, and strictly focused on the task.`,
-    `- Run any existing unit tests in the repo to verify your changes before finishing.`,
-    `- Do NOT commit changes; leave your edits in the working tree so the factory can export a clean git diff.`,
+    customInstructions?.trim() ||
+      [
+        `- Edit the files in the current git repository workspace directly.`,
+        `- Keep changes minimal, clean, and strictly focused on the task.`,
+        `- Run any existing unit tests in the repo to verify your changes before finishing.`,
+        `- Do NOT commit changes; leave your edits in the working tree so the factory can export a clean git diff.`,
+      ].join("\n"),
   );
 
   if (feedback && feedback.trim().length > 0) {
@@ -176,38 +326,89 @@ export async function runCodingAgentWorker(params: {
   agent?: AgentBackend;
   agentCmd?: string;
   model?: string;
+  promptFile?: string;
+  outputFile?: string;
 }): Promise<{ outputPath: string; tracePath: string; metrics: AgentRunMetrics }> {
   const iteration = params.iteration ?? Number(process.env.FACTORY_ITERATION ?? "1");
+  const validModes: AgentMode[] = ["spec", "plan", "implement", "review", "custom"];
+  const envMode = process.env.FACTORY_MODE as AgentMode | undefined;
   const mode: AgentMode =
     params.mode ??
-    (process.env.FACTORY_MODE === "plan" ? "plan" : "implement");
+    (envMode && validModes.includes(envMode) ? envMode : "implement");
+  const readOnly = isReadOnlyMode(mode);
 
   const taskPath = path.join(params.inputDir, "task.json");
   const repoBundlePath = path.join(params.inputDir, "repo.bundle");
-  const feedbackPath = path.join(params.inputDir, "feedback.txt");
-  const planPathCandidate = existsSync(path.join(params.inputDir, "plan.md"))
-    ? path.join(params.inputDir, "plan.md")
-    : existsSync(path.join(params.inputDir, "plan"))
-      ? path.join(params.inputDir, "plan")
-      : undefined;
+  const hasRepo = existsSync(repoBundlePath);
 
   if (!existsSync(taskPath)) {
     throw new Error(`Missing required input: ${taskPath}`);
   }
-  if (!existsSync(repoBundlePath)) {
+  if (!readOnly && !hasRepo) {
     throw new Error(
       `Missing required input: ${repoBundlePath} (pass --repo <path> to 'factory run')`,
     );
   }
 
   const task = JSON.parse(await readFile(taskPath, "utf8")) as Task;
-  const feedback = existsSync(feedbackPath) ? await readFile(feedbackPath, "utf8") : undefined;
-  const approvedPlan = planPathCandidate ? await readFile(planPathCandidate, "utf8") : undefined;
+
+  // Automatically load all upstream text/markdown/json artifacts from /factory/in
+  const readIfExists = async (...names: string[]): Promise<string | undefined> => {
+    for (const n of names) {
+      const p = path.join(params.inputDir, n);
+      if (existsSync(p)) return readFile(p, "utf8");
+    }
+    return undefined;
+  };
+
+  const feedback = await readIfExists("feedback.txt");
+  const specText = await readIfExists("spec.md", "spec");
+  const approvedPlan = await readIfExists("plan.md", "plan");
+  const answersText = await readIfExists("answers.json", "answers.txt", "answers");
+
+  const knownFiles = new Set([
+    "task.json",
+    "repo.bundle",
+    "feedback.txt",
+    "spec.md",
+    "spec",
+    "plan.md",
+    "plan",
+    "answers.json",
+    "answers.txt",
+    "answers",
+  ]);
+  const extraArtifacts: Record<string, string> = {};
+  for (const file of (await readdir(params.inputDir)).sort()) {
+    if (knownFiles.has(file)) continue;
+    if (!/\.(md|txt|json|patch|diff)$/i.test(file)) continue;
+    extraArtifacts[file] = await readFile(path.join(params.inputDir, file), "utf8");
+  }
+
+  const upstream: UpstreamContext = {
+    spec: specText,
+    plan: approvedPlan,
+    answers: answersText,
+    feedback,
+    extraArtifacts,
+  };
+
+  const promptFileRef = params.promptFile ?? process.env.FACTORY_PROMPT_FILE;
+  const customInstructions =
+    promptFileRef && existsSync(path.resolve(process.cwd(), promptFileRef))
+      ? await readFile(path.resolve(process.cwd(), promptFileRef), "utf8")
+      : undefined;
 
   const prompt =
-    mode === "plan"
-      ? buildPlannerPrompt(task, iteration)
-      : buildAgentPrompt(task, feedback, iteration, approvedPlan);
+    mode === "spec"
+      ? buildSpecPrompt(task, iteration, upstream, customInstructions)
+      : mode === "plan"
+        ? buildPlannerPrompt(task, iteration, upstream, customInstructions)
+        : mode === "review"
+          ? buildReviewPrompt(task, iteration, upstream, customInstructions)
+          : mode === "custom"
+            ? buildCustomPrompt(task, iteration, upstream, customInstructions)
+            : buildAgentPrompt(task, feedback, iteration, approvedPlan, upstream, customInstructions);
   const promptHash = `sha256:${createHash("sha256").update(prompt).digest("hex")}` as Digest;
 
   const backend =
@@ -220,10 +421,14 @@ export async function runCodingAgentWorker(params: {
   const repoDir = path.join(tmpRoot, "repo");
 
   try {
-    await execFileAsync("git", ["clone", repoBundlePath, repoDir]);
+    if (hasRepo) {
+      await execFileAsync("git", ["clone", repoBundlePath, repoDir]);
+    } else {
+      await mkdir(repoDir, { recursive: true });
+    }
 
     let parsedMetrics: Partial<AgentRunMetrics> & { resultText?: string } = {};
-    let rawPlanText = "";
+    let rawTextOutput = "";
 
     const workerEnv: Record<string, string> = {
       ...(process.env as Record<string, string>),
@@ -232,6 +437,8 @@ export async function runCodingAgentWorker(params: {
       FACTORY_ITERATION: String(iteration),
       FACTORY_FEEDBACK: feedback ?? "",
       FACTORY_PLAN: approvedPlan ?? "",
+      FACTORY_SPEC: specText ?? "",
+      FACTORY_ANSWERS: answersText ?? "",
       FACTORY_TASK_JSON: JSON.stringify(task),
     };
 
@@ -242,9 +449,9 @@ export async function runCodingAgentWorker(params: {
         "--output-format",
         "json",
         "--permission-mode",
-        mode === "plan" ? "plan" : "acceptEdits",
+        readOnly ? "plan" : "acceptEdits",
         "--allowedTools",
-        mode === "plan" ? "Read,Glob,Grep" : "Read,Edit,Write,Glob,Grep,Bash",
+        readOnly ? "Read,Glob,Grep" : "Read,Edit,Write,Glob,Grep,Bash",
       ];
       const model = params.model ?? process.env.FACTORY_AGENT_MODEL;
       if (model) args.push("--model", model);
@@ -254,15 +461,15 @@ export async function runCodingAgentWorker(params: {
         throw new Error(formatClaudeError(res));
       }
       parsedMetrics = parseClaudeJsonOutput(res.stdout);
-      rawPlanText = parsedMetrics.resultText ?? res.stdout.trim();
+      rawTextOutput = parsedMetrics.resultText ?? res.stdout.trim();
     } else if (backend === "codex") {
-      const args = mode === "plan" ? ["exec", prompt] : ["exec", "--full-auto", prompt];
+      const args = readOnly ? ["exec", prompt] : ["exec", "--full-auto", prompt];
       const res = await runCommand({ cmd: "codex", args, cwd: repoDir, env: workerEnv });
       if (res.exitCode !== 0) {
         throw new Error(`codex CLI failed (exit ${res.exitCode}): ${res.stderr || res.stdout}`);
       }
       parsedMetrics = { model: params.model ?? process.env.FACTORY_AGENT_MODEL ?? "codex" };
-      rawPlanText = res.stdout.trim();
+      rawTextOutput = res.stdout.trim();
     } else if (backend === "gemini") {
       const res = await runCommand({
         cmd: "gemini",
@@ -274,7 +481,7 @@ export async function runCodingAgentWorker(params: {
         throw new Error(`gemini CLI failed (exit ${res.exitCode}): ${res.stderr || res.stdout}`);
       }
       parsedMetrics = { model: params.model ?? process.env.FACTORY_AGENT_MODEL ?? "gemini" };
-      rawPlanText = res.stdout.trim();
+      rawTextOutput = res.stdout.trim();
     } else if (backend === "command") {
       const customCmd = params.agentCmd ?? process.env.FACTORY_AGENT_CMD;
       if (!customCmd) {
@@ -296,12 +503,12 @@ export async function runCodingAgentWorker(params: {
       if (lastLine?.startsWith("{")) {
         try {
           parsedMetrics = JSON.parse(lastLine) as Partial<AgentRunMetrics>;
-          rawPlanText = lines.slice(0, -1).join("\n").trim();
+          rawTextOutput = lines.slice(0, -1).join("\n").trim();
         } catch {
-          rawPlanText = res.stdout.trim();
+          rawTextOutput = res.stdout.trim();
         }
       } else {
-        rawPlanText = res.stdout.trim();
+        rawTextOutput = res.stdout.trim();
       }
     } else {
       throw new Error(`Unsupported coding agent backend: "${String(backend)}"`);
@@ -309,14 +516,16 @@ export async function runCodingAgentWorker(params: {
 
     let outputPath: string;
     let changedFiles: string[] = [];
+    const targetFileName =
+      params.outputFile ?? process.env.FACTORY_OUTPUT_FILE ?? defaultOutputFileForMode(mode);
 
-    if (mode === "plan") {
-      const workspacePlanFile = path.join(repoDir, "plan.md");
-      const finalPlan = existsSync(workspacePlanFile)
-        ? await readFile(workspacePlanFile, "utf8")
-        : rawPlanText || `# Plan for ${task.title}\n\n(No plan output emitted)\n`;
-      outputPath = path.join(params.outputDir, "plan.md");
-      await writeFile(outputPath, finalPlan, "utf8");
+    if (readOnly) {
+      const workspaceOutFile = path.join(repoDir, targetFileName);
+      const finalText = existsSync(workspaceOutFile)
+        ? await readFile(workspaceOutFile, "utf8")
+        : rawTextOutput || `# ${mode} output for ${task.title}\n\n(No output emitted)\n`;
+      outputPath = path.join(params.outputDir, targetFileName);
+      await writeFile(outputPath, finalText, "utf8");
     } else {
       await execFileAsync("git", ["add", "-N", "."], { cwd: repoDir });
       const { stdout: diffText } = await execFileAsync("git", ["diff", "--binary"], {
@@ -331,7 +540,7 @@ export async function runCodingAgentWorker(params: {
         .filter(Boolean)
         .map((line) => line.slice(3).trim());
 
-      outputPath = path.join(params.outputDir, "changes.patch");
+      outputPath = path.join(params.outputDir, targetFileName);
       await writeFile(outputPath, diffText, "utf8");
     }
 
@@ -366,8 +575,8 @@ export async function runCodingAgentWorker(params: {
       "utf8",
     );
 
-    if (mode === "plan") {
-      console.log(`[coding-agent:${backend}:plan] iteration=${iteration} wrote plan.md`);
+    if (readOnly) {
+      console.log(`[coding-agent:${backend}:${mode}] iteration=${iteration} wrote ${targetFileName}`);
     } else {
       console.log(
         `[coding-agent:${backend}] iteration=${iteration} edited ${changedFiles.length} file(s): ${changedFiles.join(", ") || "(no changes)"}`,

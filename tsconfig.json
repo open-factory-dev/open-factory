@@ -13,6 +13,7 @@
     { "path": "plugins/verifier-testcontainers" },
     { "path": "plugins/gate-opa-wasm" },
     { "path": "plugins/publisher-github-pr" },
+    { "path": "plugins/publisher-notify" },
     { "path": "packages/cli" }
   ]
 }

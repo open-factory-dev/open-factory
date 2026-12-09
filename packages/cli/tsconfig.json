@@ -15,6 +15,7 @@
     { "path": "../../plugins/sandbox-firecracker" },
     { "path": "../../plugins/verifier-testcontainers" },
     { "path": "../../plugins/gate-opa-wasm" },
-    { "path": "../../plugins/publisher-github-pr" }
+    { "path": "../../plugins/publisher-github-pr" },
+    { "path": "../../plugins/publisher-notify" }
   ]
 }

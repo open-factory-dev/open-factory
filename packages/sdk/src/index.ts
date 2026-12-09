@@ -5,6 +5,7 @@ import {
   type ApproveStep,
   type BudgetConfig,
   type FactoryManifest,
+  type FactoryStep,
   type GateManifest,
   type GateRule,
   type PublisherConfig,
@@ -56,7 +57,7 @@ export interface DefineGateInput {
   labels?: Record<string, string>;
   matchLabels?: Record<string, string>;
   matchPublisher?: string;
-  engine?: "builtin" | "opa-wasm" | "cel";
+  engine?: string;
   requiredPredicates?: string[];
   policy?: string;
   rules?: GateRule[];
@@ -93,4 +94,8 @@ export function verifyStep(step: Omit<VerifyStep, "kind">): VerifyStep {
 
 export function approveStep(step: Omit<ApproveStep, "kind">): ApproveStep {
   return { ...step, kind: "approve" };
+}
+
+export function factoryStep(step: Omit<FactoryStep, "kind">): FactoryStep {
+  return { ...step, kind: "factory" };
 }

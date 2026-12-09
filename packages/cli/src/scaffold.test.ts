@@ -1,0 +1,386 @@
+import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { describe, it } from "node:test";
+import {
+  SPI_VERSION,
+  type CanonicalIR,
+  type SandboxDriver,
+  type WorkerDriver,
+} from "@open-factory/spec";
+import { WorkflowEngine } from "@open-factory/core";
+import { loadFactoryFile } from "@open-factory/pack";
+import { loadDotEnv, upsertDotEnv } from "./env.js";
+import { runCli } from "./index.js";
+import { startStudioServer, type StudioStateModel } from "./studio.js";
+import { normalizeWebhookTask, parseTriggerIntervalMs, startWatchDaemon } from "./watch.js";
+
+describe("3-Question Scaffolder (spec-to-pr, auto-detect, .env)", () => {
+  it("factory init --preset spec-to-pr generates spec -> clarify -> plan -> implement -> verify + .env.example", async () => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), "of-scaffold-spec-"));
+    const targetDir = path.join(tmpDir, "feature-factory");
+
+    try {
+      const initCode = await runCli([
+        "init",
+        targetDir,
+        "--preset",
+        "spec-to-pr",
+        "--trigger",
+        "github-issue-labeled",
+        "--label",
+        "ai-ready",
+        "--approver",
+        "slack-approval",
+        "--yes",
+      ]);
+      assert.equal(initCode, 0);
+      assert.equal(existsSync(path.join(targetDir, "factory.yaml")), true);
+      assert.equal(existsSync(path.join(targetDir, "factory.lock")), true);
+      assert.equal(existsSync(path.join(targetDir, ".env.example")), true);
+      assert.equal(existsSync(path.join(targetDir, "gates/release-gate.yaml")), true);
+      assert.equal(existsSync(path.join(targetDir, "holdout/holdout.json")), true);
+      assert.equal(existsSync(path.join(targetDir, "workers")), false);
+
+      const parsed = await loadFactoryFile(path.join(targetDir, "factory.yaml"));
+      assert.equal(parsed.config.triggers[0]?.type, "github-issue-labeled");
+      assert.deepEqual(
+        parsed.config.workflow.steps.map((s) => s.id),
+        ["spec", "clarify", "plan", "implement", "grade-holdout"],
+      );
+      const specStep = parsed.config.workflow.steps[0];
+      assert.equal(specStep?.kind, "work");
+      assert.deepEqual(specStep?.command, ["--mode", "spec"]);
+
+      const envExample = await readFile(path.join(targetDir, ".env.example"), "utf8");
+      assert.ok(envExample.includes("SLACK_WEBHOOK_URL"));
+      assert.equal(await runCli(["validate", "-f", path.join(targetDir, "factory.yaml")]), 0);
+    } finally {
+      await rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("upsertDotEnv writes .env + .gitignore and loadDotEnv populates unset env vars", async () => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), "of-dotenv-test-"));
+    const prev = process.env.OF_TEST_SECRET_KEY;
+    delete process.env.OF_TEST_SECRET_KEY;
+    try {
+      await upsertDotEnv(tmpDir, { OF_TEST_SECRET_KEY: "super-secret-value" });
+      const gitignore = await readFile(path.join(tmpDir, ".gitignore"), "utf8");
+      assert.ok(gitignore.includes(".env"));
+      assert.ok(gitignore.includes(".factory/"));
+
+      const loaded = await loadDotEnv(tmpDir);
+      assert.deepEqual(loaded, ["OF_TEST_SECRET_KEY"]);
+      assert.equal(process.env.OF_TEST_SECRET_KEY, "super-secret-value");
+    } finally {
+      if (prev === undefined) delete process.env.OF_TEST_SECRET_KEY;
+      else process.env.OF_TEST_SECRET_KEY = prev;
+      await rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("factory add supports spec, review, trigger, approve, verifier, gate, and webhook hook", async () => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), "of-scaffold-add-"));
+    const targetDir = path.join(tmpDir, "growing-factory");
+    const factoryYaml = path.join(targetDir, "factory.yaml");
+
+    try {
+      assert.equal(
+        await runCli(["init", targetDir, "--preset", "minimal", "--trigger", "manual", "--yes"]),
+        0,
+      );
+      assert.equal(
+        await runCli(["add", "trigger", "webhook", "-f", factoryYaml, "--path", "/trigger", "--yes"]),
+        0,
+      );
+      assert.equal(
+        await runCli(["add", "approve", "clarify", "-f", factoryYaml, "--channel", "slack-approval", "--yes"]),
+        0,
+      );
+      assert.equal(
+        await runCli(["add", "step", "review", "-f", factoryYaml, "--mode", "review", "--yes"]),
+        0,
+      );
+      assert.equal(
+        await runCli(["add", "verifier", "grade-holdout", "-f", factoryYaml, "--runner", "pytest", "--yes"]),
+        0,
+      );
+      assert.equal(
+        await runCli([
+          "add",
+          "hook",
+          "onGateDeny",
+          "-f",
+          factoryYaml,
+          "--webhook",
+          "https://hooks.slack.com/services/T00/B00/XXXX",
+          "--yes",
+        ]),
+        0,
+      );
+      assert.equal(
+        await runCli(["add", "gate", "org-policy", "-f", factoryYaml, "--engine", "opa-wasm", "--yes"]),
+        0,
+      );
+
+      const parsed = await loadFactoryFile(factoryYaml);
+      assert.deepEqual(
+        parsed.config.workflow.steps.map((s) => s.id),
+        ["spec", "clarify", "review", "grade-holdout"],
+      );
+      assert.equal(await runCli(["validate", "-f", factoryYaml]), 0);
+    } finally {
+      await rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("factory doctor runs cleanly", async () => {
+    assert.equal(await runCli(["doctor"]), 0);
+  });
+});
+
+describe("Local Web Visual Studio (factory studio)", () => {
+  it("serves Visual Studio HTML, saves custom prompts & secrets to .env, runs workflow, and resumes Q&A", async () => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), "of-studio-test-"));
+    const factoryPath = path.join(tmpDir, "factory.yaml");
+    const stateDir = path.join(tmpDir, ".factory");
+
+    const mockSandbox: SandboxDriver = {
+      handshake: { spiVersion: SPI_VERSION, name: "local", capabilities: [] },
+      async create(req) {
+        return { id: `sbx_${req.stepId}`, driver: "local", image: "local", workDir: tmpDir };
+      },
+      async exec(req) {
+        await writeFile(path.join(req.outputDir, "spec.md"), "# Generated Spec\n- Q1: OAuth?\n", "utf8");
+        return { exitCode: 0, durationMs: 5, stdout: "ok", stderr: "" };
+      },
+      async destroy() {},
+    };
+
+    const mockApprover: WorkerDriver = {
+      handshake: { spiVersion: SPI_VERSION, name: "manual-approval", capabilities: ["worker.async-human"] },
+      async execute() {
+        return {
+          outcome: "AWAITING_HUMAN",
+          resumeToken: "studio_tok_42",
+          outputs: [],
+          trace: { workerId: "manual-approval", exitCode: 0 },
+          usage: { durationMs: 0, metering: "worker-reported" },
+        };
+      },
+    };
+
+    const studio = await startStudioServer({
+      factoryPath,
+      stateDir,
+      port: 0,
+      createEngine: (baseDir) =>
+        new WorkflowEngine({
+          stateDir,
+          workspaceRoot: baseDir,
+          plugins: {
+            sandboxes: new Map([["local", mockSandbox]]),
+            workers: new Map([["manual-approval", mockApprover]]),
+            verifiers: new Map(),
+            publishers: new Map(),
+          },
+        }),
+    });
+
+    try {
+      // 1. Serves HTML page
+      const htmlRes = await fetch(`${studio.url}/`);
+      assert.equal(htmlRes.status, 200);
+      const html = await htmlRes.text();
+      assert.ok(html.includes("Open Factory Studio"));
+
+      // 2. Loads initial state
+      const stateRes = await fetch(`${studio.url}/api/state`);
+      assert.equal(stateRes.status, 200);
+      const { state } = (await stateRes.json()) as { state: StudioStateModel };
+
+      // 3. Customize steps + custom spec prompt + save via POST /api/save
+      state.name = "visual-spec-factory";
+      state.steps = [
+        { id: "spec", kind: "spec", prompt: "Always list 3 security questions." },
+        { id: "clarify", kind: "manual-approval", prompt: "Answer the 3 questions" },
+      ];
+      state.publisher.mode = "none";
+      state.gateEngine = "none";
+      state.secrets = { slackWebhookUrl: "https://hooks.slack.com/services/T/B/X" };
+
+      const saveRes = await fetch(`${studio.url}/api/save`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(state),
+      });
+      assert.equal(saveRes.status, 200);
+      const saved = (await saveRes.json()) as { ok: boolean; yaml: string };
+      assert.equal(saved.ok, true);
+      assert.ok(saved.yaml.includes("--prompt-file"));
+      assert.equal(existsSync(path.join(tmpDir, "prompts/spec.md")), true);
+      assert.equal(existsSync(path.join(tmpDir, ".env")), true);
+      // Verify Slack secret is NEVER written into factory.yaml!
+      assert.equal(saved.yaml.includes("hooks.slack.com"), false);
+
+      // 4. Run factory via POST /api/run -> pauses at clarify
+      const runRes = await fetch(`${studio.url}/api/run`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ prompt: "Add SSO login", enableProxy: false }),
+      });
+      assert.equal(runRes.status, 200);
+      const { runId } = (await runRes.json()) as { runId: string };
+
+      let runState: { status: string; resumeToken?: string } = { status: "RUNNING" };
+      for (let i = 0; i < 20; i++) {
+        const poll = await fetch(`${studio.url}/api/runs/${runId}`);
+        runState = (await poll.json()) as { status: string; resumeToken?: string };
+        if (runState.status !== "RUNNING") break;
+        await new Promise((r) => setTimeout(r, 30));
+      }
+      assert.equal(runState.status, "AWAITING_HUMAN");
+      assert.equal(runState.resumeToken, "studio_tok_42");
+
+      // 5. Resume with answer via POST /api/resume -> SUCCEEDED
+      const resRes = await fetch(`${studio.url}/api/resume`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          runId,
+          token: "studio_tok_42",
+          approved: true,
+          answer: "Use SAML 2.0 + Okta",
+        }),
+      });
+      assert.equal(resRes.status, 200);
+
+      for (let i = 0; i < 20; i++) {
+        const poll = await fetch(`${studio.url}/api/runs/${runId}`);
+        runState = (await poll.json()) as { status: string };
+        if (runState.status !== "RUNNING") break;
+        await new Promise((r) => setTimeout(r, 30));
+      }
+      assert.equal(runState.status, "SUCCEEDED");
+    } finally {
+      await studio.stop();
+      await rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("factory watch Trigger Daemon", () => {
+  it("parses cron/duration intervals and normalizes GitHub & generic webhook tasks", () => {
+    assert.equal(parseTriggerIntervalMs("15m"), 15 * 60_000);
+    assert.equal(parseTriggerIntervalMs("*/5 * * * *"), 5 * 60_000);
+
+    const ghTask = normalizeWebhookTask(
+      { issue: { number: 77, title: "Fix auth", body: "Token expired" } },
+      "demo",
+    );
+    assert.equal(ghTask.id, "gh-issue-77");
+    assert.equal(ghTask.type, "github-issue");
+    assert.equal(ghTask.title, "Fix auth");
+  });
+
+  it("triggers a workflow via POST /trigger and resumes paused approval via POST /resume", async () => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), "of-watch-test-"));
+    const mockSandbox: SandboxDriver = {
+      handshake: { spiVersion: SPI_VERSION, name: "mock", capabilities: [] },
+      async create(req) {
+        return { id: `sbx_${req.stepId}`, driver: "mock", image: "mock", workDir: tmpDir };
+      },
+      async exec() {
+        return { exitCode: 0, durationMs: 5, stdout: "ok", stderr: "" };
+      },
+      async destroy() {},
+    };
+    const mockApprover: WorkerDriver = {
+      handshake: { spiVersion: SPI_VERSION, name: "manual-approval", capabilities: ["worker.async-human"] },
+      async execute() {
+        return {
+          outcome: "AWAITING_HUMAN",
+          resumeToken: "watch_tok_1",
+          outputs: [],
+          trace: { workerId: "manual-approval", exitCode: 0 },
+          usage: { durationMs: 0, metering: "worker-reported" },
+        };
+      },
+    };
+
+    const engine = new WorkflowEngine({
+      stateDir: path.join(tmpDir, ".factory"),
+      workspaceRoot: tmpDir,
+      plugins: {
+        sandboxes: new Map([["mock", mockSandbox]]),
+        workers: new Map([["manual-approval", mockApprover]]),
+        verifiers: new Map(),
+        publishers: new Map(),
+      },
+    });
+
+    const ir: CanonicalIR = {
+      irVersion: "v1alpha1",
+      pinnedDigests: {},
+      gates: [],
+      factory: {
+        apiVersion: "factory.oss/v1alpha1",
+        kind: "Factory",
+        metadata: { name: "watch-demo", labels: {} },
+        config: {
+          triggers: [{ type: "webhook", match: { path: "/trigger" } }],
+          sandboxes: {
+            s1: { driver: "mock", image: "mock", egress: "deny-all", env: {} },
+          },
+          workflow: {
+            steps: [
+              { id: "clarify", kind: "approve", worker: "manual-approval", inputs: ["task"] },
+              { id: "implement", kind: "work", sandbox: "s1", worker: "mock", inputs: ["task", "clarify.answers"], outputs: [] },
+            ],
+          },
+          publishers: [],
+        },
+      },
+    };
+
+    const daemon = await startWatchDaemon({
+      ir,
+      engine,
+      port: 0,
+      onLog: () => {},
+    });
+
+    try {
+      assert.ok(daemon.port && daemon.port > 0);
+      const trigRes = await fetch(`http://127.0.0.1:${daemon.port}/trigger`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ title: "Webhook Feature", prompt: "Build feature X" }),
+      });
+      assert.equal(trigRes.status, 200);
+      const trigJson = (await trigRes.json()) as { runId: string; status: string; resumeToken: string };
+      assert.equal(trigJson.status, "AWAITING_HUMAN");
+
+      const resRes = await fetch(`http://127.0.0.1:${daemon.port}/resume`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          runId: trigJson.runId,
+          token: "watch_tok_1",
+          approved: true,
+          answer: "Use OAuth2 PKCE",
+        }),
+      });
+      assert.equal(resRes.status, 200);
+      const resJson = (await resRes.json()) as { status: string };
+      assert.equal(resJson.status, "SUCCEEDED");
+    } finally {
+      await daemon.stop();
+      engine.store.close();
+      await rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+});

@@ -175,6 +175,20 @@ npm run build
 npm test
 ```
 
+### 0. Build Your Own Factory in 30 Seconds (`factory init` or `factory studio`)
+Auto-detects your coding agent (`claude`/`codex`/`gemini`), git repo, and test runner in 3 plain-English questions—or launch the local **Visual Web Studio** in your browser to click together `work`, `approve` (with Slack test ping & revise loopback), `verify`, `factory` (composable OCI sub-factories), `Gate`, and `github-pr` / `notify` end nodes:
+
+```bash
+# 3-question interactive CLI scaffolder (generates factory.yaml, .env.example, factory.lock)
+npm run factory -- init ./my-factory
+
+# Open Visual Web Studio in your browser (http://127.0.0.1:4321)
+npm run factory -- studio -f ./my-factory/factory.yaml --repo ./my-app --open
+
+# Or run as an always-on laptop Trigger Watcher (GitHub issues / webhooks / cron + macOS caffeinate)
+npm run factory -- watch -f ./my-factory/factory.yaml --repo ./my-app --prevent-sleep --proxy
+```
+
 ### 1. Offline CVE Maintenance Demo (~100ms, zero API keys)
 Demonstrates `factory.lock` verification, bounded repair loops (iteration 1 fails out-of-band holdout → sanitized feedback → iteration 2 passes), SLSA L3 Ed25519 attestations, fail-closed `Gate` enforcement, and mid-workflow `replay`:
 
@@ -239,13 +253,13 @@ npm run factory -- run \
 
 | Agent (`FACTORY_AGENT`) | CLI Invoked | Modes Supported | Usage & Trace Captured | Auth / Env Vars |
 | :--- | :--- | :--- | :--- | :--- |
-| **`claude`** *(default)* | `claude -p --output-format json` | `implement` (`acceptEdits`) & `plan` (`Read,Glob,Grep` read-only) | Exact `model`, `promptHash`, `num_turns`, input/output tokens, `costUsd` | `claude.ai` login, `ANTHROPIC_API_KEY`, Bedrock/Vertex (`ANTHROPIC_*`, `CLAUDE_*`, `AWS_*`, `VERTEX_*`) |
-| **`codex`** | `codex exec` | `implement` (`--full-auto`) & `plan` | `model`, `promptHash`, changed files | `OPENAI_API_KEY` / Codex login |
-| **`gemini`** | `gemini -p` | `implement` & `plan` | `model`, `promptHash`, changed files | `GEMINI_API_KEY` / Gemini login |
-| **`command`** | `/bin/sh -c "$FACTORY_AGENT_CMD"` | `implement` & `plan` | Optional last-line JSON `{ model, toolCalls, costUsd }` + `promptHash` | Any custom script, local Ollama wrapper, or deterministic test harness |
+| **`claude`** *(default)* | `claude -p --output-format json` | `spec`, `plan`, `review`, `custom` (`Read,Glob,Grep` read-only) & `implement` (`acceptEdits`) | Exact `model`, `promptHash`, `num_turns`, input/output tokens, `costUsd` | `claude.ai` login, `ANTHROPIC_API_KEY`, Bedrock/Vertex (`ANTHROPIC_*`, `CLAUDE_*`, `AWS_*`, `VERTEX_*`) |
+| **`codex`** | `codex exec` | `spec`, `plan`, `review`, `custom` & `implement` (`--full-auto`) | `model`, `promptHash`, changed files | `OPENAI_API_KEY` / Codex login |
+| **`gemini`** | `gemini -p` | `spec`, `plan`, `review`, `custom` & `implement` | `model`, `promptHash`, changed files | `GEMINI_API_KEY` / Gemini login |
+| **`command`** | `/bin/sh -c "$FACTORY_AGENT_CMD"` | `spec`, `plan`, `review`, `custom` & `implement` | Optional last-line JSON `{ model, toolCalls, costUsd }` + `promptHash` | Any custom script, local Ollama wrapper, or deterministic test harness |
 
-- Override model with `FACTORY_AGENT_MODEL` or `--model <name>`.
-- In `--mode plan`, the worker outputs `/factory/out/plan.md`. When fed into a downstream `implement` step (`inputs: [task, repo, plan.plan]`), `plan.md` is automatically injected into the agent's prompt.
+- Override model with `FACTORY_AGENT_MODEL` or `--model <name>`, and customize any step's instructions with `--prompt-file ./prompts/<step>.md` and `--output <file>.md`.
+- Every AI step automatically loads all upstream CAS artifacts mounted in `/factory/in` (`spec.md`, `answers.json`, `plan.md`, `feedback.txt`) into its prompt—so `Spec → Slack Q&A (with --revise loopback) → Plan → Implement → Review` chains with zero glue scripts.
 
 ---
 
@@ -263,6 +277,7 @@ Every integration lives behind a narrow **Service Provider Interface (SPI)** def
 | [`@open-factory/verifier-testcontainers`](./plugins/verifier-testcontainers) | `VerifierDriver` | `testcontainers` | Out-of-band grading harness: clones `repo.bundle` separately, applies `changes.patch`, runs optional `setupCommand`, executes unseen holdout tests, and sanitizes failure feedback |
 | [`@open-factory/gate-opa-wasm`](./plugins/gate-opa-wasm) | `GateEvaluator` | `opa-wasm` | Pure sub-millisecond WebAssembly OPA evaluator (`@open-policy-agent/opa-wasm`) with `sha256` caching and fail-closed verdicts |
 | [`@open-factory/publisher-github-pr`](./plugins/publisher-github-pr) | `PublisherDriver` | `github-pr` | Opens live GitHub PRs via authenticated **`gh` CLI** (or `GITHUB_TOKEN` REST API), pushing branches from an isolated temp clone so your working tree is never touched; defaults to inspectable dry-run markdown + `.patch` |
+| [`@open-factory/publisher-notify`](./plugins/publisher-notify) | `PublisherDriver` | `notify` | Sends verified completion summaries (SLSA level, attestation count, artifact digests) to Slack Block Kit or any HTTP webhook; defaults to local dry-run JSON receipt |
 | Built-in CLI & Core adapters | `WorkerDriver`, `GateEvaluator`, `ArtifactRouter` | `manual-approval`, `builtin`, `S3ArtifactRouter` | Zero-cost CLI pause/resume approval worker, declarative YAML rule gate evaluator, and zero-dependency AWS SigV4 S3/MinIO/R2 CAS |
 
 ---
@@ -354,26 +369,34 @@ Or implement a TypeScript plugin directly under `plugins/<name>/` against the na
 
 ---
 
-## 📦 Multi-Repo Pack Inheritance (`extends:`) & Typed SDK
+## 📦 Share, Inherit (`extends:`), & Compose (`kind: factory`) via OCI
 
-Platform teams can publish one base factory + org gates as an OCI Pack (`factory pack push`), and downstream repos inherit everything in ~15 lines:
+Share any factory to GHCR, Docker Hub, ECR, or Harbor—and run it directly like a Docker image:
 
-```yaml
-apiVersion: factory.oss/v1alpha1
-kind: Factory
-metadata:
-  name: billing-service-factory
-  labels: { service: billing }
-config:
-  extends: oci://ghcr.io/my-org/packs/cve-maintenance:v1.0
-  publishers:
-    - name: github-pr
-      driver: github-pr
-      options: { repo: my-org/billing-service, base: main }
+```bash
+factory pack push -f factory.yaml --to oci://ghcr.io/my-org/packs/spec-to-pr:v1
+factory run oci://ghcr.io/my-org/packs/spec-to-pr:v1 --prompt "Add OAuth" --repo ./my-app --verify-cosign
 ```
 
-- **Policy-safe merge:** Mandatory org `Gates` and `Triggers` append (cannot be deleted downstream), and `budget` keeps the stricter cap.
-- **Typed SDK:** Prefer TypeScript over YAML? Use [`@open-factory/sdk`](./packages/sdk/src/index.ts) (`defineFactory`, `defineGate`, `workStep`, `verifyStep`, `approveStep`).
+- **Inheritance (`extends:`):** Downstream repos inherit an org base factory—mandatory org `Gates`, `Triggers`, and `Hooks` append (cannot be deleted downstream), and `budget` keeps the stricter cap.
+- **Composition (`kind: factory` + `uses:`):** Snap published factories together as steps inside a larger pipeline while sharing one `$USD` Proxy cap, CAS, and rolled-up cryptographic Ledger:
+
+```yaml
+workflow:
+  steps:
+    - id: spec-stage
+      kind: factory
+      uses: oci://ghcr.io/my-org/packs/spec-and-clarify:v1
+      inputs: [task, repo]
+      outputs: [spec, answers]
+    - id: code-stage
+      kind: factory
+      uses: oci://ghcr.io/my-org/packs/verified-coder:v2
+      inputs: [task, repo, spec-stage.spec, spec-stage.answers]
+      outputs: [changes]
+```
+
+- **Typed SDK:** Prefer TypeScript over YAML? Use [`@open-factory/sdk`](./packages/sdk/src/index.ts) (`defineFactory`, `defineGate`, `workStep`, `verifyStep`, `approveStep`, `factoryStep`).
 
 ---
 
@@ -383,10 +406,15 @@ Run via `npm run factory -- <command>` (or globally after `npm link -w packages/
 
 | Command | Description |
 | :--- | :--- |
+| `factory init [dir] [--preset spec-to-pr\|bugfix\|code-review] [--yes]` | 3-question auto-detecting scaffolder generating `factory.yaml`, `factory.lock`, gates, holdouts, and `.env.example` |
+| `factory studio [-f factory.yaml] [--repo <dir>] [--port 4321] [--open]` | Launch the local browser Visual Studio to build pipelines, test Slack webhooks, edit prompts, and run/approve live |
+| `factory add <trigger\|step\|approve\|verifier\|gate\|hook> [-f factory.yaml]` | Incrementally add supported plugin primitives to an existing factory |
+| `factory watch -f <factory.yaml> [--repo <dir>] [--prevent-sleep] [--proxy]` | Run an always-on local Trigger Watcher (GitHub issue poller, HTTP `/trigger` & `/resume` webhooks, cron, macOS `caffeinate`) |
+| `factory doctor` | Check local runtimes, coding agent CLIs, Docker, `gh`, `cosign`, Slack, and S3 env vars |
 | `factory validate -f <factory.yaml> [--gates <dir>]` | Resolve `extends:`, validate workflow graph, print Canonical IR summary |
-| `factory lock -f <factory.yaml> [-o factory.lock]` | Pin all pack, sandbox, worker, and holdout refs to `sha256` digests |
-| `factory run -f <factory.yaml> (-t <task.json> \| --prompt "<text>" \| --issue <num>) [--repo <dir>] [--proxy] [--s3-bucket <name>] [--frozen-lockfile]` | Execute workflow end-to-end with SQLite persistence, optional Control Plane LLM & Credential Proxy (`--proxy`), S3 CAS, Ledger signing, Gates, Hooks, and Publishing |
-| `factory resume <runId> --token <token> [--approve \| --reject] [--answer "<text>" \| --response <file>]` | Resume a zero-cost `AWAITING_HUMAN` run, optionally persisting structured Q&A answers as immutable CAS artifacts (`answers.json` / `answers.txt`) |
+| `factory lock -f <factory.yaml> [-o factory.lock]` | Pin all pack, sub-factory, sandbox, worker, and holdout refs to `sha256` digests |
+| `factory run [oci://...] [-f <factory.yaml>] (-t <task.json> \| --prompt "<text>" \| --issue <num>) [--repo <dir>] [--proxy] [--verify-cosign] [--s3-bucket <name>] [--frozen-lockfile]` | Execute a local or `oci://` factory end-to-end with SQLite persistence, LLM Proxy (`--proxy`), S3 CAS, Ledger signing, Gates, Hooks, and Publishing |
+| `factory resume <runId> --token <token> [--approve \| --revise "<feedback>" \| --reject] [--answer "<text>" \| --response <file>]` | Resume a zero-cost `AWAITING_HUMAN` checkpoint—approve with Q&A answers, loop back to revise an upstream node (`--revise`), or reject |
 | `factory replay <runId> --from <stepId> [--workspace <dir>] [--proxy]` | Clone upstream checkpoints and replay from `<stepId>` reusing cached CAS artifacts |
 | `factory inspect <runId> [--export-sigstore <dir>]` | Inspect steps, verify every Ed25519 Ledger attestation signature, view Gate decisions & publications, and optionally export Sigstore v0.3 DSSE bundles |
 | `factory runs` | List recent workflow runs and statuses |
@@ -426,7 +454,8 @@ open-factory/
 │   ├── worker-slack-approval/     # Async Slack Block Kit approval Worker (webhook + Bot API)
 │   ├── verifier-testcontainers/   # Out-of-band holdout Verifier (git-patch test suites, setupCommand, sanitized feedback)
 │   ├── gate-opa-wasm/             # Pure WebAssembly OPA GateEvaluator (@open-policy-agent/opa-wasm)
-│   └── publisher-github-pr/       # GitHub PR Publisher (gh CLI, REST API, isolated temp-clone push, dry-run diff bundle)
+│   ├── publisher-github-pr/       # GitHub PR Publisher (gh CLI, REST API, isolated temp-clone push, dry-run diff bundle)
+│   └── publisher-notify/          # Slack Block Kit & HTTP Webhook End Notification Publisher
 └── examples/
     ├── cve-maintenance-pack/      # Offline Day-0 bounded repair loop demo
     ├── real-bugfix-factory/       # Real Git + Claude/Codex/Gemini + hidden node --test holdout demo

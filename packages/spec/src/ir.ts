@@ -134,14 +134,26 @@ export const ApproveStepSchema = z.object({
   worker: z.string().min(1),
   inputs: z.array(z.string()).default([]),
   prompt: z.string().optional(),
+  onReject: FailureLoopSchema.optional(),
   timeout: DurationSchema.optional(),
 });
 export type ApproveStep = z.infer<typeof ApproveStepSchema>;
+
+export const FactoryStepSchema = z.object({
+  id: z.string().min(1),
+  kind: z.literal("factory"),
+  uses: z.string().min(1),
+  inputs: z.array(z.string()).default([]),
+  outputs: z.array(z.string()).default([]),
+  timeout: DurationSchema.optional(),
+});
+export type FactoryStep = z.infer<typeof FactoryStepSchema>;
 
 export const WorkflowStepSchema = z.discriminatedUnion("kind", [
   WorkStepSchema,
   VerifyStepSchema,
   ApproveStepSchema,
+  FactoryStepSchema,
 ]);
 export type WorkflowStep = z.infer<typeof WorkflowStepSchema>;
 

@@ -9,6 +9,7 @@ import {
   type CanonicalIR,
   type Digest,
   type ExecutionTrace,
+  type FactoryStep,
   type PublisherDriver,
   type SandboxDriver,
   type Task,
@@ -61,7 +62,16 @@ export interface RunOptions {
 
 export interface ResumeOptions extends RunOptions {
   responsePayload?: Record<string, unknown> | string;
+  revise?: boolean;
+  feedback?: string;
 }
+
+export type SubFactoryResolver = (
+  usesRef: string,
+  parentWorkspaceRoot: string,
+) => Promise<{ ir: CanonicalIR; workspaceRoot: string }>;
+
+const MAX_SUBFACTORY_DEPTH = 5;
 
 export interface RunSummary {
   run: RunRecord;
@@ -79,6 +89,7 @@ export class WorkflowEngine {
   readonly hookRunner: HookRunner;
   readonly plugins: ControlPlanePlugins;
   private readonly workspaceRoot: string;
+  private readonly subFactoryResolver?: SubFactoryResolver;
 
   constructor(params: {
     stateDir: string;
@@ -89,6 +100,7 @@ export class WorkflowEngine {
     gateBroker?: GateBroker;
     hookRunner?: HookRunner;
     plugins: ControlPlanePlugins;
+    subFactoryResolver?: SubFactoryResolver;
   }) {
     this.workspaceRoot = params.workspaceRoot ?? process.cwd();
     this.store = params.store ?? new ControlPlaneStore(path.join(params.stateDir, "control-plane.db"));
@@ -97,6 +109,7 @@ export class WorkflowEngine {
     this.gateBroker = params.gateBroker ?? new GateBroker();
     this.hookRunner = params.hookRunner ?? new HookRunner(this.workspaceRoot);
     this.plugins = params.plugins;
+    this.subFactoryResolver = params.subFactoryResolver;
   }
 
   async run(ir: CanonicalIR, task: Task, opts: RunOptions = {}): Promise<RunSummary> {
@@ -212,31 +225,17 @@ export class WorkflowEngine {
     if (currentIdx < 0) {
       throw new Error(`Paused step "${run.currentStepId}" not found`);
     }
+    const pausedStep = steps[currentIdx]!;
 
-    if (!approved) {
-      this.store.updateRun(runId, {
-        status: "FAILED",
-        finishedAt: new Date().toISOString(),
-        errorMessage: `Human approval rejected at step "${run.currentStepId}"`,
-      });
-      await this.hookRunner.fire(run.ir.factory.config.hooks, "onFailure", {
-        runId,
-        factoryName: run.factoryName,
-        stepId: run.currentStepId,
-        status: "FAILED",
-        error: `Human approval rejected at step "${run.currentStepId}"`,
-      });
-      return this.buildSummary(runId, {}, "SKIPPED");
-    }
-
-    // Reconstruct artifact map from prior completed steps
+    // Reconstruct artifact map from prior completed steps (needed for both approve & revise)
     const taskRef = await this.cas.put(
       "task.json",
       JSON.stringify(run.task, null, 2),
       "application/json",
     );
     const artifactMap: Record<string, ArtifactRef> = { task: taskRef };
-    for (const exec of this.store.getStepExecutions(runId)) {
+    const priorExecs = this.store.getStepExecutions(runId);
+    for (const exec of priorExecs) {
       if (exec.inputs["repo.bundle"] && !artifactMap["repo"]) {
         artifactMap["repo"] = exec.inputs["repo.bundle"];
         artifactMap["repo.bundle"] = exec.inputs["repo.bundle"];
@@ -246,6 +245,106 @@ export class WorkflowEngine {
           artifactMap[`${exec.stepId}.${k}`] = v;
         }
       }
+    }
+
+    // Handle Human Checkpoint Revise Loopback (`--revise "feedback"` with `onReject.loopTo`)
+    const wantsRevise =
+      Boolean(opts.revise) ||
+      (!approved &&
+        pausedStep.kind === "approve" &&
+        Boolean(pausedStep.onReject) &&
+        Boolean(opts.feedback));
+
+    if (wantsRevise) {
+      if (pausedStep.kind !== "approve" || !pausedStep.onReject) {
+        throw new Error(
+          `Cannot revise at step "${pausedStep.id}": no onReject.loopTo configured on this approve step.`,
+        );
+      }
+      const approveAttempts = priorExecs.filter((e) => e.stepId === pausedStep.id).length;
+      if (approveAttempts >= pausedStep.onReject.maxIterations) {
+        const reason = `Human revision limit (${pausedStep.onReject.maxIterations}) reached at step "${pausedStep.id}"`;
+        this.store.updateRun(runId, {
+          status: "FAILED",
+          finishedAt: new Date().toISOString(),
+          errorMessage: reason,
+        });
+        await this.hookRunner.fire(run.ir.factory.config.hooks, "onFailure", {
+          runId,
+          factoryName: run.factoryName,
+          stepId: pausedStep.id,
+          status: "FAILED",
+          error: reason,
+        });
+        await this.hookRunner.fire(run.ir.factory.config.hooks, "afterRun", {
+          runId,
+          factoryName: run.factoryName,
+          status: "FAILED",
+          error: reason,
+        });
+        opts.onEvent?.({ type: "run:finished", runId, message: reason });
+        return this.buildSummary(runId, artifactMap, "SKIPPED");
+      }
+
+      const loopIdx = steps.findIndex((s) => s.id === pausedStep.onReject!.loopTo);
+      if (loopIdx < 0) {
+        throw new Error(`onReject.loopTo target "${pausedStep.onReject.loopTo}" not found`);
+      }
+
+      const feedbackText =
+        opts.feedback ??
+        (typeof opts.responsePayload === "string"
+          ? opts.responsePayload
+          : opts.responsePayload
+            ? JSON.stringify(opts.responsePayload, null, 2)
+            : "Human reviewer requested revisions.");
+
+      opts.onEvent?.({
+        type: "step:retry",
+        runId,
+        stepId: pausedStep.id,
+        iteration: approveAttempts,
+        message: `Human requested revision; looping back to "${pausedStep.onReject.loopTo}" (${approveAttempts}/${pausedStep.onReject.maxIterations})`,
+      });
+      await this.hookRunner.fire(run.ir.factory.config.hooks, "onRetry", {
+        runId,
+        factoryName: run.factoryName,
+        stepId: pausedStep.id,
+        stepKind: pausedStep.kind,
+        iteration: approveAttempts,
+        status: "RETRYING",
+        data: {
+          loopTo: pausedStep.onReject.loopTo,
+          maxIterations: pausedStep.onReject.maxIterations,
+          humanFeedback: feedbackText,
+        },
+      });
+
+      this.store.updateRun(runId, { status: "RUNNING", resumeToken: undefined });
+      return this.executeFromIndex(runId, run.ir, run.task, artifactMap, loopIdx, opts, feedbackText);
+    }
+
+    if (!approved) {
+      const reason = `Human approval rejected at step "${run.currentStepId}"`;
+      this.store.updateRun(runId, {
+        status: "FAILED",
+        finishedAt: new Date().toISOString(),
+        errorMessage: reason,
+      });
+      await this.hookRunner.fire(run.ir.factory.config.hooks, "onFailure", {
+        runId,
+        factoryName: run.factoryName,
+        stepId: run.currentStepId,
+        status: "FAILED",
+        error: reason,
+      });
+      await this.hookRunner.fire(run.ir.factory.config.hooks, "afterRun", {
+        runId,
+        factoryName: run.factoryName,
+        status: "FAILED",
+        error: reason,
+      });
+      return this.buildSummary(runId, artifactMap, "SKIPPED");
     }
 
     // If human supplied structured Q&A answers on resume, persist as immutable CAS Artifact
@@ -274,6 +373,7 @@ export class WorkflowEngine {
     artifactMap: Record<string, ArtifactRef>,
     startIndex: number,
     opts: RunOptions,
+    initialFeedback?: string,
   ): Promise<RunSummary> {
     const workflow = ir.factory.config.workflow;
     const steps = workflow.steps;
@@ -310,8 +410,11 @@ export class WorkflowEngine {
     }
 
     const stepIterations = new Map<string, number>();
+    for (const prev of this.store.getStepExecutions(runId)) {
+      stepIterations.set(prev.stepId, Math.max(stepIterations.get(prev.stepId) ?? 0, prev.iteration));
+    }
     let totalCostUsd = this.store.getRun(runId)?.totalCostUsd ?? 0;
-    let pendingFeedback: string | undefined;
+    let pendingFeedback: string | undefined = initialFeedback;
 
     try {
       if (startIndex === 0) {
@@ -500,6 +603,31 @@ export class WorkflowEngine {
             stepKind: step.kind,
             iteration,
             status: "SUCCEEDED",
+          });
+          idx += 1;
+        } else if (step.kind === "factory") {
+          const subCost = await this.executeFactoryStep(
+            runId,
+            task,
+            step,
+            iteration,
+            artifactMap,
+            abortController.signal,
+            opts,
+            proxy,
+            this.workspaceRoot,
+            0,
+          );
+          totalCostUsd += subCost;
+          this.store.updateRun(runId, { totalCostUsd });
+          await this.hookRunner.fire(hooks, "afterStep", {
+            runId,
+            factoryName,
+            stepId: step.id,
+            stepKind: step.kind,
+            iteration,
+            status: "SUCCEEDED",
+            data: { uses: step.uses, subCostUsd: subCost },
           });
           idx += 1;
         }
@@ -979,6 +1107,7 @@ export class WorkflowEngine {
     artifactMap: Record<string, ArtifactRef>,
     signal: AbortSignal,
     opts: RunOptions,
+    workspaceRootOverride?: string,
   ): Promise<{ passed: boolean; passRate: number; sanitizedFeedback: string }> {
     const verifierDriver =
       this.plugins.verifiers.get(step.verifier) ?? this.plugins.verifiers.get("default");
@@ -992,9 +1121,10 @@ export class WorkflowEngine {
     const tmpDir = path.join(os.tmpdir(), "open-factory", runId, `verify-${step.id}-${iteration}`);
     const artifactPaths = await this.cas.materializeInputs(stepInputs, tmpDir);
 
+    const effectiveWorkspaceRoot = workspaceRootOverride ?? this.workspaceRoot;
     const resolvedHoldout =
       step.holdoutSuite.startsWith("./") || step.holdoutSuite.startsWith("../")
-        ? path.resolve(this.workspaceRoot, step.holdoutSuite)
+        ? path.resolve(effectiveWorkspaceRoot, step.holdoutSuite)
         : step.holdoutSuite;
 
     const handle = await verifierDriver.provision({
@@ -1148,6 +1278,207 @@ export class WorkflowEngine {
     });
 
     return { awaitingHuman: false };
+  }
+
+  /**
+   * Composable Sub-Factory Node (`kind: "factory"`).
+   * Invokes a local or `oci://` published factory under the parent's shared Control Plane,
+   * CAS, Proxy spend cap, AbortSignal, and rolled-up cryptographic Ledger.
+   */
+  private async executeFactoryStep(
+    runId: string,
+    task: Task,
+    step: FactoryStep,
+    iteration: number,
+    parentArtifactMap: Record<string, ArtifactRef>,
+    signal: AbortSignal,
+    opts: RunOptions,
+    proxy: LlmCredentialProxy | undefined,
+    parentWorkspaceRoot: string,
+    depth: number,
+  ): Promise<number> {
+    if (depth >= MAX_SUBFACTORY_DEPTH) {
+      throw new Error(
+        `Sub-factory recursion depth limit (${MAX_SUBFACTORY_DEPTH}) exceeded at step "${step.id}" (${step.uses})`,
+      );
+    }
+    if (!this.subFactoryResolver) {
+      throw new Error(
+        `Sub-factory step "${step.id}" (${step.uses}) requires a subFactoryResolver configured on WorkflowEngine`,
+      );
+    }
+
+    const startedAt = new Date().toISOString();
+    const execId = `${runId}:${step.id}:${iteration}`;
+    const stepInputs = this.resolveStepInputs(step.inputs, parentArtifactMap);
+
+    const { ir: childIr, workspaceRoot: childWorkspaceRoot } = await this.subFactoryResolver(
+      step.uses,
+      parentWorkspaceRoot,
+    );
+
+    const childArtifacts: Record<string, ArtifactRef> = {};
+    if (parentArtifactMap["task"]) childArtifacts["task"] = parentArtifactMap["task"];
+    if (parentArtifactMap["repo"]) {
+      childArtifacts["repo"] = parentArtifactMap["repo"];
+      childArtifacts["repo.bundle"] = parentArtifactMap["repo"];
+    }
+    for (const inputKey of step.inputs) {
+      const ref = parentArtifactMap[inputKey];
+      if (!ref) continue;
+      const shortKey = inputKey.includes(".") ? inputKey.split(".").pop()! : inputKey;
+      childArtifacts[inputKey] = ref;
+      childArtifacts[shortKey] = ref;
+      childArtifacts[ref.name] = ref;
+    }
+
+    const childSteps = childIr.factory.config.workflow.steps;
+    const childIters = new Map<string, number>();
+    let childCostUsd = 0;
+    let childFeedback: string | undefined;
+    let cIdx = 0;
+
+    while (cIdx < childSteps.length) {
+      if (signal.aborted) {
+        throw signal.reason instanceof Error
+          ? signal.reason
+          : new Error(`Sub-factory "${step.id}" aborted due to parent budget/signal`);
+      }
+
+      const rawChild = childSteps[cIdx]!;
+      const namespacedId = `${step.id}/${rawChild.id}`;
+      const cIter = (childIters.get(rawChild.id) ?? 0) + 1;
+      childIters.set(rawChild.id, cIter);
+
+      if (rawChild.kind === "work") {
+        const namespacedWork: WorkStep = { ...rawChild, id: namespacedId };
+        const cost = await this.executeWorkStep(
+          runId,
+          childIr,
+          task,
+          namespacedWork,
+          cIter,
+          childArtifacts,
+          childFeedback,
+          signal,
+          opts,
+          proxy,
+        );
+        childFeedback = undefined;
+        childCostUsd += cost;
+        // Mirror outputs under both rawChild.id.<out> and bare <out> for downstream child steps
+        for (const out of rawChild.outputs) {
+          const ref = childArtifacts[`${namespacedId}.${out}`] ?? childArtifacts[out];
+          if (ref) {
+            childArtifacts[`${rawChild.id}.${out}`] = ref;
+            childArtifacts[out] = ref;
+          }
+        }
+        cIdx += 1;
+      } else if (rawChild.kind === "verify") {
+        const namespacedVerify: VerifyStep = { ...rawChild, id: namespacedId };
+        const outcome = await this.executeVerifyStep(
+          runId,
+          childIr,
+          namespacedVerify,
+          cIter,
+          childArtifacts,
+          signal,
+          opts,
+          childWorkspaceRoot,
+        );
+        if (outcome.passed) {
+          cIdx += 1;
+        } else if (rawChild.onFailure && cIter < rawChild.onFailure.maxIterations) {
+          const loopIdx = childSteps.findIndex((s) => s.id === rawChild.onFailure!.loopTo);
+          childFeedback = outcome.sanitizedFeedback;
+          cIdx = loopIdx >= 0 ? loopIdx : childSteps.length;
+        } else {
+          throw new Error(
+            `Sub-factory "${step.id}" verification step "${rawChild.id}" failed: ${outcome.sanitizedFeedback}`,
+          );
+        }
+      } else if (rawChild.kind === "approve") {
+        const namespacedApprove: ApproveStep = { ...rawChild, id: namespacedId };
+        const outcome = await this.executeApproveStep(
+          runId,
+          namespacedApprove,
+          cIter,
+          childArtifacts,
+          signal,
+          opts,
+        );
+        if (outcome.awaitingHuman) {
+          throw new Error(
+            `Sub-factory "${step.id}" paused at approve step "${rawChild.id}". Place human approve checkpoints in the top-level workflow to support pause/resume.`,
+          );
+        }
+        cIdx += 1;
+      } else if (rawChild.kind === "factory") {
+        const nestedCost = await this.executeFactoryStep(
+          runId,
+          task,
+          { ...rawChild, id: namespacedId },
+          cIter,
+          childArtifacts,
+          signal,
+          opts,
+          proxy,
+          childWorkspaceRoot,
+          depth + 1,
+        );
+        childCostUsd += nestedCost;
+        for (const out of rawChild.outputs) {
+          const ref = childArtifacts[`${namespacedId}.${out}`] ?? childArtifacts[out];
+          if (ref) {
+            childArtifacts[`${rawChild.id}.${out}`] = ref;
+            childArtifacts[out] = ref;
+          }
+        }
+        cIdx += 1;
+      }
+    }
+
+    // Export declared outputs from child back into parent artifactMap
+    const exportedOutputs: Record<string, ArtifactRef> = {};
+    for (const declared of step.outputs) {
+      const ref =
+        childArtifacts[declared] ??
+        Object.entries(childArtifacts).find(([k]) => k.endsWith(`.${declared}`))?.[1];
+      if (ref) {
+        exportedOutputs[declared] = ref;
+        parentArtifactMap[`${step.id}.${declared}`] = ref;
+        parentArtifactMap[declared] = ref;
+      }
+    }
+
+    this.store.recordStepExecution({
+      id: execId,
+      runId,
+      stepId: step.id,
+      stepKind: step.kind,
+      iteration,
+      status: "SUCCEEDED",
+      inputs: stepInputs,
+      outputs: exportedOutputs,
+      usage: {
+        durationMs: Date.now() - Date.parse(startedAt),
+        costUsd: childCostUsd,
+        metering: proxy ? "control-plane-proxy" : "worker-reported",
+      },
+      startedAt,
+      finishedAt: new Date().toISOString(),
+    });
+
+    opts.onEvent?.({
+      type: "step:succeeded",
+      runId,
+      stepId: step.id,
+      iteration,
+      message: `Sub-factory "${step.id}" (${childIr.factory.metadata.name}) exported ${Object.keys(exportedOutputs).length} artifact(s)`,
+    });
+
+    return childCostUsd;
   }
 
   private resolveStepInputs(
