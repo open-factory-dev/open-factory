@@ -291,23 +291,32 @@ export class LocalProcessSandboxDriver implements SandboxDriver {
     const stripFile = (ref: string): string =>
       ref.startsWith("file://") ? ref.slice("file://".length) : ref;
 
+    const resolveWorkerCmd = (): { cmd: string; args: string[] } => {
+      if (isPathRef(req.workerRef)) {
+        const resolved = path.resolve(this.workspaceRoot, stripFile(req.workerRef));
+        if (resolved.endsWith(".js") || resolved.endsWith(".mjs") || resolved.endsWith(".cjs")) {
+          return { cmd: process.execPath, args: [resolved] };
+        }
+        return { cmd: resolved, args: [] };
+      }
+      return { cmd: req.workerRef, args: [] };
+    };
+
     if (req.command && req.command.length > 0) {
       const first = req.command[0]!;
-      cmd = isPathRef(first) ? path.resolve(this.workspaceRoot, stripFile(first)) : first;
-      args = req.command.slice(1);
-    } else if (isPathRef(req.workerRef)) {
-      const resolved = path.resolve(this.workspaceRoot, stripFile(req.workerRef));
-      if (resolved.endsWith(".js") || resolved.endsWith(".mjs") || resolved.endsWith(".cjs")) {
-        cmd = process.execPath;
-        args = [resolved];
+      if (first.startsWith("-")) {
+        // Flag-style command (e.g. ["--mode", "spec"]) passes arguments to req.workerRef
+        const base = resolveWorkerCmd();
+        cmd = base.cmd;
+        args = [...base.args, ...req.command];
       } else {
-        cmd = resolved;
-        args = [];
+        cmd = isPathRef(first) ? path.resolve(this.workspaceRoot, stripFile(first)) : first;
+        args = req.command.slice(1);
       }
     } else {
-      // Bare executable name on PATH (e.g. "open-factory-coding-agent" or any custom CLI)
-      cmd = req.workerRef;
-      args = [];
+      const base = resolveWorkerCmd();
+      cmd = base.cmd;
+      args = base.args;
     }
 
     const allowEgress = cfg?.egress === "allowlist";
@@ -362,6 +371,7 @@ export class LocalProcessSandboxDriver implements SandboxDriver {
       env: {
         PATH: effectivePath,
         HOME: req.handle.workDir,
+        FACTORY_WORKSPACE_ROOT: this.workspaceRoot,
         ...passthroughEnv,
         ...req.env,
         FACTORY_IN: req.inputDir,

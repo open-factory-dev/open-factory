@@ -283,11 +283,50 @@ export class LlmCredentialProxy {
     }
 
     // Inject real provider credentials strictly inside the Control Plane
-    if (params.provider === "anthropic" && this.credentials.anthropicApiKey) {
+    if (params.provider === "anthropic") {
+      if (!this.credentials.anthropicApiKey) {
+        return {
+          status: 503,
+          headers: { "content-type": "application/json" },
+          body: Buffer.from(
+            JSON.stringify({
+              error:
+                "ANTHROPIC_API_KEY is not set for Control-Plane LLM Proxy. Add it to .env/shell or disable enforceProxyMetering to use CLI OAuth login.",
+            }),
+            "utf8",
+          ),
+        };
+      }
       outHeaders["x-api-key"] = this.credentials.anthropicApiKey;
-    } else if (params.provider === "openai" && this.credentials.openaiApiKey) {
+    } else if (params.provider === "openai") {
+      if (!this.credentials.openaiApiKey) {
+        return {
+          status: 503,
+          headers: { "content-type": "application/json" },
+          body: Buffer.from(
+            JSON.stringify({
+              error:
+                "OPENAI_API_KEY is not set for Control-Plane LLM Proxy. Add it to .env/shell or disable enforceProxyMetering.",
+            }),
+            "utf8",
+          ),
+        };
+      }
       outHeaders["authorization"] = `Bearer ${this.credentials.openaiApiKey}`;
-    } else if (params.provider === "gemini" && this.credentials.geminiApiKey) {
+    } else if (params.provider === "gemini") {
+      if (!this.credentials.geminiApiKey) {
+        return {
+          status: 503,
+          headers: { "content-type": "application/json" },
+          body: Buffer.from(
+            JSON.stringify({
+              error:
+                "GEMINI_API_KEY is not set for Control-Plane LLM Proxy. Add it to .env/shell or disable enforceProxyMetering.",
+            }),
+            "utf8",
+          ),
+        };
+      }
       outHeaders["x-goog-api-key"] = this.credentials.geminiApiKey;
     }
 

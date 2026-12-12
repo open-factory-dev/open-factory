@@ -9,6 +9,7 @@ import {
   type GateManifest,
   type HookAction,
   type HooksConfig,
+  type PublisherConfig,
   type SandboxConfig,
   type TriggerConfig,
   type WorkStep,
@@ -30,10 +31,16 @@ import {
 import {
   PromptCancelledError,
   askConfirm,
-  askHorizontal,
+  askInline,
+  askMulti,
   askText,
   askVertical,
-  renderBox,
+  glyph,
+  railIntro,
+  railLine,
+  railOutro,
+  railStepDone,
+  railStepStart,
   ui,
 } from "./prompts.js";
 
@@ -62,66 +69,66 @@ function uniqueStepId(base: string, steps: WorkflowStep[]): string {
   return `${base}-${n}`;
 }
 
-function formatTriggers(triggers: TriggerConfig[]): string {
-  if (triggers.length === 0) return "⚡ manual";
+function formatTriggerLabel(triggers: TriggerConfig[]): string {
+  if (triggers.length === 0) return "manual";
   return triggers
     .map((t) => {
       if (t.type === "github-issue-labeled") {
         const lbl = typeof t.match?.label === "string" ? t.match.label : "ai-ready";
-        return `🏷️ issue:${lbl}`;
+        return `github-issue:${lbl}`;
       }
       if (t.type === "webhook") {
         const route = typeof t.match?.path === "string" ? t.match.path : "/trigger";
-        return `🌐 ${route}`;
+        return `webhook:${route}`;
       }
       if (t.type === "cron") {
         const sched = typeof t.match?.schedule === "string" ? t.match.schedule : "30m";
-        return `⏰ ${sched}`;
+        return `cron:${sched}`;
       }
-      return "⚡ manual";
+      return "manual";
     })
     .join(" + ");
 }
 
 export function formatPipeline(steps: WorkflowStep[], triggers: TriggerConfig[] = []): string {
-  const parts: string[] = [formatTriggers(triggers)];
+  const parts: string[] = [`${glyph.radioOff} start ${ui.dim(`(${formatTriggerLabel(triggers)})`)}`];
   if (steps.length === 0) {
-    parts.push(ui.dim("(empty)"));
-    return parts.join(" → ");
+    parts.push(ui.dim("(no steps yet)"));
+    return parts.join(` ${glyph.arrow} `);
   }
   for (const step of steps) {
     if (step.kind === "work") {
-      const icon = step.command?.includes("spec")
-        ? "📄"
-        : step.command?.includes("plan")
-          ? "📋"
-          : step.command?.includes("review")
-            ? "🔍"
-            : "🤖";
-      parts.push(`${icon} ${ui.bold(step.id)}`);
+      parts.push(`${ui.dim("[work]")} ${ui.bold(step.id)}`);
     } else if (step.kind === "approve") {
-      const icon = step.worker === "slack-approval" ? "💬" : "✋";
-      parts.push(`${icon} ${ui.magenta(step.id)}`);
+      const loop = step.onReject ? ui.yellow(` ↺ ${step.onReject.loopTo}`) : "";
+      parts.push(`${ui.dim("(approve)")} ${ui.cyan(step.id)}${loop}`);
     } else if (step.kind === "verify") {
-      const retry = step.onFailure ? ui.yellow(` ↺ ${step.onFailure.loopTo}`) : "";
-      parts.push(`🧪 ${ui.bold(step.id)}${retry}`);
+      const loop = step.onFailure ? ui.yellow(` ↺ ${step.onFailure.loopTo}`) : "";
+      parts.push(`${ui.dim("[verify]")} ${ui.bold(step.id)}${loop}`);
+    } else if (step.kind === "factory") {
+      parts.push(`${ui.dim("{factory}")} ${ui.bold(step.id)}`);
     }
   }
-  return parts.join(" → ");
+  return parts.join(` ${glyph.arrow} `);
 }
 
 function autoInputsForStep(
-  kind: "spec" | "plan" | "implement" | "review" | "approve" | "verify",
+  kind: "spec" | "plan" | "implement" | "review" | "container" | "approve" | "verify" | "factory",
   steps: WorkflowStep[],
 ): string[] {
   const inputs: string[] = [];
-  if (kind === "spec" || kind === "plan" || kind === "implement" || kind === "review") {
+  if (
+    kind === "spec" ||
+    kind === "plan" ||
+    kind === "implement" ||
+    kind === "review" ||
+    kind === "container" ||
+    kind === "factory"
+  ) {
     inputs.push("task", "repo");
     for (const s of steps) {
-      if (s.kind === "work") {
-        for (const o of s.outputs) {
-          inputs.push(`${s.id}.${o}`);
-        }
+      if (s.kind === "work" || s.kind === "factory") {
+        for (const o of s.outputs) inputs.push(`${s.id}.${o}`);
       } else if (s.kind === "approve") {
         inputs.push(`${s.id}.answers`);
       }
@@ -131,20 +138,23 @@ function autoInputsForStep(
 
   if (kind === "approve") {
     inputs.push("task");
-    const lastWork = [...steps].reverse().find((s): s is WorkStep => s.kind === "work");
-    if (lastWork && lastWork.outputs[0]) {
-      inputs.push(`${lastWork.id}.${lastWork.outputs[0]}`);
+    const lastProducer = [...steps]
+      .reverse()
+      .find((s) => (s.kind === "work" || s.kind === "factory") && s.outputs.length > 0);
+    if (lastProducer && (lastProducer.kind === "work" || lastProducer.kind === "factory")) {
+      inputs.push(`${lastProducer.id}.${lastProducer.outputs[0]}`);
     }
     return inputs;
   }
 
+  // verify
   inputs.push("repo");
   const lastImpl =
     [...steps]
       .reverse()
       .find((s): s is WorkStep => s.kind === "work" && s.outputs.includes("changes")) ??
-    [...steps].reverse().find((s): s is WorkStep => s.kind === "work");
-  if (lastImpl && lastImpl.outputs[0]) {
+    [...steps].reverse().find((s) => s.kind === "work" || s.kind === "factory");
+  if (lastImpl && (lastImpl.kind === "work" || lastImpl.kind === "factory") && lastImpl.outputs[0]) {
     inputs.push(`${lastImpl.id}.${lastImpl.outputs[0]}`);
   }
   return inputs;
@@ -159,7 +169,7 @@ export function holdoutTemplates(runner: TestRunnerChoice): {
       manifest: { command: ["pytest", "-q", ".holdout-tests"], copyTo: ".holdout-tests" },
       testFile: {
         name: "test_acceptance.py",
-        content: `def test_acceptance():\n    # Hidden acceptance check run out-of-band by Open Factory Verifier\n    assert True\n`,
+        content: `def test_acceptance():\n    # Out-of-band holdout check executed by Open Factory Verifier\n    assert True\n`,
       },
     };
   }
@@ -278,7 +288,7 @@ export function defaultReleaseGate(
           ? [
               {
                 id: "holdout-pass",
-                field: "ledger.evalPassRate",
+                field: "ledger.summaries.eval.passRate",
                 op: ">=" as const,
                 value: 1,
                 message: "Out-of-band holdout verifier must achieve 100% pass rate",
@@ -361,7 +371,7 @@ export function buildPresetSteps(preset: PresetChoice, approver = "manual-approv
         kind: "work",
         sandbox: "default",
         worker: "open-factory-coding-agent",
-        command: ["--mode", "spec"],
+        prompt: "Inspect the task and repo read-only. Write a concise Markdown spec with goals, edge cases, and open clarifying questions.",
         inputs: ["task", "repo"],
         outputs: ["spec"],
       },
@@ -369,15 +379,16 @@ export function buildPresetSteps(preset: PresetChoice, approver = "manual-approv
         id: "clarify",
         kind: "approve",
         worker: approver,
-        prompt: "Review spec.md and reply with answers to any clarifying questions",
+        prompt: "Review spec.md and approve with answers or request revisions",
         inputs: ["task", "spec.spec"],
+        onReject: { loopTo: "spec", maxIterations: 3 },
       },
       {
         id: "plan",
         kind: "work",
         sandbox: "default",
         worker: "open-factory-coding-agent",
-        command: ["--mode", "plan"],
+        prompt: "Inspect the repo, spec, and human answers read-only. Write a file-by-file implementation plan.",
         inputs: ["task", "repo", "spec.spec", "clarify.answers"],
         outputs: ["plan"],
       },
@@ -386,7 +397,7 @@ export function buildPresetSteps(preset: PresetChoice, approver = "manual-approv
         kind: "work",
         sandbox: "default",
         worker: "open-factory-coding-agent",
-        command: ["--mode", "implement"],
+        prompt: "Implement the approved spec and plan cleanly in the repo and run existing tests.",
         inputs: ["task", "repo", "spec.spec", "clarify.answers", "plan.plan"],
         outputs: ["changes"],
       },
@@ -409,7 +420,7 @@ export function buildPresetSteps(preset: PresetChoice, approver = "manual-approv
         kind: "work",
         sandbox: "default",
         worker: "open-factory-coding-agent",
-        command: ["--mode", "plan"],
+        prompt: "Inspect the task and repo read-only. Write a concise file-by-file implementation plan.",
         inputs: ["task", "repo"],
         outputs: ["plan"],
       },
@@ -417,15 +428,16 @@ export function buildPresetSteps(preset: PresetChoice, approver = "manual-approv
         id: "approve-plan",
         kind: "approve",
         worker: approver,
-        prompt: "Review plan.md and approve or reply with adjustments",
+        prompt: "Review plan.md and approve or request revisions",
         inputs: ["task", "plan.plan"],
+        onReject: { loopTo: "plan", maxIterations: 3 },
       },
       {
         id: "implement",
         kind: "work",
         sandbox: "default",
         worker: "open-factory-coding-agent",
-        command: ["--mode", "implement"],
+        prompt: "Implement the approved plan cleanly in the repo and run existing tests.",
         inputs: ["task", "repo", "plan.plan", "approve-plan.answers"],
         outputs: ["changes"],
       },
@@ -448,7 +460,7 @@ export function buildPresetSteps(preset: PresetChoice, approver = "manual-approv
         kind: "work",
         sandbox: "default",
         worker: "open-factory-coding-agent",
-        command: ["--mode", "review"],
+        prompt: "Audit the repository read-only for bugs, security risks, and missing test coverage.",
         inputs: ["task", "repo"],
         outputs: ["review"],
       },
@@ -462,21 +474,20 @@ export function buildPresetSteps(preset: PresetChoice, approver = "manual-approv
         kind: "work",
         sandbox: "default",
         worker: "open-factory-coding-agent",
-        command: ["--mode", "spec"],
+        prompt: "Inspect the task and repo read-only. Write a concise Markdown specification.",
         inputs: ["task", "repo"],
         outputs: ["spec"],
       },
     ];
   }
 
-  // bugfix
   return [
     {
       id: "implement",
       kind: "work",
       sandbox: "default",
       worker: "open-factory-coding-agent",
-      command: ["--mode", "implement"],
+      prompt: "Fix the issue cleanly in the repo and verify with existing unit tests.",
       inputs: ["task", "repo"],
       outputs: ["changes"],
     },
@@ -502,26 +513,26 @@ async function promptForTrigger(
     triggerFlag ??
     (nonInteractive
       ? "manual"
-      : await askVertical<TriggerKindChoice>("2. How should this factory start?", [
+      : await askVertical<TriggerKindChoice>("How should this factory start?", [
           {
             value: "manual",
-            label: "⚡ Run manually from CLI",
-            hint: "Pass --prompt, --issue, or task.json whenever you want",
+            label: "manual",
+            hint: "run on-demand via `factory run --prompt / --issue`",
           },
           {
             value: "github-issue-labeled",
-            label: "🏷️ Watch GitHub issues with a label",
-            hint: "Auto-triggers whenever an issue gets labeled (via `factory watch`)",
+            label: "github-issue",
+            hint: "watch GitHub issues with a label via `factory watch`",
           },
           {
             value: "webhook",
-            label: "🌐 Receive a webhook (Confluence / Jira / Slack)",
-            hint: "Starts a local HTTP endpoint (`POST /trigger` via `factory watch`)",
+            label: "webhook",
+            hint: "receive HTTP POST events (Confluence, Jira, Slack)",
           },
           {
             value: "cron",
-            label: "⏰ Run on a recurring schedule",
-            hint: "Runs automatically every N minutes/hours (via `factory watch`)",
+            label: "cron",
+            hint: "run automatically on a recurring interval",
           },
         ]));
 
@@ -531,11 +542,13 @@ async function promptForTrigger(
         ? flags.label
         : nonInteractive
           ? "ai-ready"
-          : await askText("   GitHub label to watch", "ai-ready");
+          : await askText("GitHub label", "ai-ready");
     const repo =
       typeof flags["gh-repo"] === "string"
         ? flags["gh-repo"]
-        : detectedGithubRepo ?? "";
+        : nonInteractive
+          ? (detectedGithubRepo ?? "")
+          : await askText("GitHub repo (org/name)", detectedGithubRepo ?? "");
     return {
       type: "github-issue-labeled",
       match: { label, ...(repo ? { repo } : {}) },
@@ -548,7 +561,7 @@ async function promptForTrigger(
         ? flags.path
         : nonInteractive
           ? "/trigger"
-          : await askText("   Webhook endpoint path", "/trigger");
+          : await askText("Webhook path", "/trigger");
     return { type: "webhook", match: { path: route } };
   }
 
@@ -558,7 +571,7 @@ async function promptForTrigger(
         ? flags.schedule
         : nonInteractive
           ? "30m"
-          : await askText("   Schedule interval (e.g. 15m, 1h)", "30m");
+          : await askText("Schedule interval (e.g. 15m, 1h, 24h)", "30m");
     return { type: "cron", match: { schedule } };
   }
 
@@ -566,8 +579,8 @@ async function promptForTrigger(
 }
 
 /**
- * `factory init [dir]` — Dead-simple 3-question setup that auto-detects your repo, agent, and test runner.
- * For visual editing & tweaking any block/prompt/Slack webhook, run `factory studio`.
+ * `factory init [dir]` — Clean, geometric, step-by-step factory scaffolder (zero emojis).
+ * Guides the user through all 5 steps: Basics -> Start -> Runtime -> Workflow Steps -> Gate & End.
  */
 export async function runInitCommand(
   positionals: string[],
@@ -575,10 +588,11 @@ export async function runInitCommand(
 ): Promise<number> {
   const nonInteractive = Boolean(flags.yes || flags.y);
   const targetArg = positionals[0];
+  const TOTAL = 5;
 
   try {
     const detected = await detectLocalContext(process.cwd());
-    const factoryName = slugify(
+    const suggestedName = slugify(
       typeof flags.name === "string"
         ? flags.name
         : targetArg
@@ -587,40 +601,25 @@ export async function runInitCommand(
             ? `${detected.githubRepo.split("/")[1]}-factory`
             : "my-factory",
     );
-    const outDir = path.resolve(process.cwd(), targetArg ?? factoryName);
 
-    console.log(`\n${ui.bold("🏭 Open Factory")} ${ui.dim("— 3-step setup")}`);
-    console.log(
-      ui.dim(
-        `Detected: ${detected.agent} CLI ${detected.agentInstalled ? "✔" : "(not found)"} · tests: ${detected.testRunner}${detected.githubRepo ? ` · repo: ${detected.githubRepo}` : ""}\n`,
-      ),
+    railIntro(
+      "open-factory",
+      `create a new factory · detected ${detected.agent}${detected.githubRepo ? ` · ${detected.githubRepo}` : ""}`,
     );
 
-    // Question 1: What should this factory do? (Vertical — descriptive!)
-    const presetFlag = typeof flags.preset === "string" ? (flags.preset as PresetChoice) : undefined;
-    const preset: PresetChoice =
-      presetFlag ??
-      (nonInteractive
-        ? "spec-to-pr"
-        : await askVertical<PresetChoice>("1. What should this factory do?", [
-            {
-              value: "spec-to-pr",
-              label: "📄 Spec → Questions → Plan → Code → Tests → PR",
-              hint: "Full feature flow: drafts spec, pauses for your answers, plans, codes & verifies",
-            },
-            {
-              value: "bugfix",
-              label: "🐛 Bugfix → Tests → PR",
-              hint: "Fast autonomous loop: edits repo, runs hidden tests (up to 3 retries), opens PR",
-            },
-            {
-              value: "code-review",
-              label: "🔍 Code & Security Review",
-              hint: "Read-only AI audit producing a signed review report",
-            },
-          ]));
+    // ── Step 1 of 5: Basics ──────────────────────────────────────────────
+    railStepStart(1, TOTAL, "Basics");
+    const factoryName = nonInteractive
+      ? suggestedName
+      : slugify(await askText("Factory name", suggestedName));
+    const defaultDir = targetArg ?? `./${factoryName}`;
+    const outDirArg = nonInteractive ? defaultDir : await askText("Directory", defaultDir);
+    const outDir = path.resolve(process.cwd(), outDirArg);
+    const relOut = path.relative(process.cwd(), outDir) || ".";
+    railStepDone(1, TOTAL, "Basics", `${factoryName} (${relOut}/)`);
 
-    // Question 2: How should it start? (Vertical — descriptive!)
+    // ── Step 2 of 5: Start (Trigger) ─────────────────────────────────────
+    railStepStart(2, TOTAL, "Start (Trigger)");
     const triggerFlag =
       typeof flags.trigger === "string" ? (flags.trigger as TriggerKindChoice) : undefined;
     const primaryTrigger = await promptForTrigger(
@@ -630,109 +629,410 @@ export async function runInitCommand(
       detected.githubRepo,
     );
     const triggers: TriggerConfig[] = [primaryTrigger];
+    railStepDone(2, TOTAL, "Start", formatTriggerLabel(triggers));
 
-    // Question 3: Where should it ask questions / approvals? (Horizontal — 2 quick pills!)
-    let approver: "manual-approval" | "slack-approval" =
+    // ── Step 3 of 5: Runtime & Budget ────────────────────────────────────
+    railStepStart(3, TOTAL, "Runtime");
+    const agentFlag =
+      typeof flags.agent === "string" ? (flags.agent as CodingAgentChoice) : undefined;
+    const agent: CodingAgentChoice = nonInteractive
+      ? (agentFlag ?? detected.agent)
+      : (agentFlag ??
+        (await askInline<CodingAgentChoice>(
+          "Agent",
+          [
+            { value: "claude", label: "claude" },
+            { value: "codex", label: "codex" },
+            { value: "gemini", label: "gemini" },
+          ],
+          detected.agent === "codex" ? 1 : detected.agent === "gemini" ? 2 : 0,
+        )));
+
+    const sandboxFlag =
+      typeof flags.sandbox === "string" ? (flags.sandbox as SandboxDriverChoice) : undefined;
+    const sandboxDriver: SandboxDriverChoice = nonInteractive
+      ? (sandboxFlag ?? "local")
+      : (sandboxFlag ??
+        (await askInline<SandboxDriverChoice>("Sandbox", [
+          { value: "local", label: "local", hint: "fast local CLI execution" },
+          { value: "docker", label: "docker", hint: "hermetic --network=none container (SLSA L3)" },
+          { value: "firecracker", label: "firecracker", hint: "Linux KVM microVM with snapshots" },
+        ])));
+
+    const hasApiKeyForAgent =
+      (agent === "claude" && Boolean(process.env.ANTHROPIC_API_KEY)) ||
+      (agent === "codex" && Boolean(process.env.OPENAI_API_KEY)) ||
+      (agent === "gemini" && Boolean(process.env.GEMINI_API_KEY));
+
+    let maxCostUsd =
+      typeof flags["max-cost"] === "string" ? Number.parseFloat(flags["max-cost"]) || 5.0 : 5.0;
+    let enforceProxy =
+      flags["no-proxy"] === true
+        ? false
+        : typeof flags["max-cost"] === "string"
+          ? true
+          : hasApiKeyForAgent;
+    if (!nonInteractive && typeof flags["max-cost"] !== "string") {
+      const cap = await askInline<"5" | "10" | "25" | "advisory">(
+        "Spend cap",
+        [
+          { value: "5", label: "$5 proxy", hint: "hard 429 cutoff via API key in host/.env" },
+          { value: "10", label: "$10 proxy", hint: "hard 429 cutoff via API key in host/.env" },
+          { value: "25", label: "$25 proxy", hint: "hard 429 cutoff via API key in host/.env" },
+          {
+            value: "advisory",
+            label: "advisory",
+            hint: "works with CLI OAuth login (claude.ai / codex login); no API key required",
+          },
+        ],
+        hasApiKeyForAgent ? 0 : 3,
+      );
+      if (cap === "advisory") {
+        enforceProxy = false;
+      } else {
+        enforceProxy = true;
+        maxCostUsd = Number.parseFloat(cap);
+      }
+    }
+    railStepDone(
+      3,
+      TOTAL,
+      "Runtime",
+      `${agent} · ${sandboxDriver} · ${enforceProxy ? `$${maxCostUsd} proxy cap` : "advisory"}`,
+    );
+
+    // ── Step 4 of 5: Workflow Steps (step by step) ───────────────────────
+    railStepStart(4, TOTAL, "Workflow Steps", "kinds: work · approve · verify · factory");
+
+    const presetFlag = typeof flags.preset === "string" ? (flags.preset as PresetChoice) : undefined;
+    const approverFlag =
       flags.approver === "slack-approval" || flags.approver === "slack"
         ? "slack-approval"
         : "manual-approval";
+
+    let steps: WorkflowStep[] = [];
+    let holdoutRunner: TestRunnerChoice = detected.testRunner;
+
+    if (nonInteractive || presetFlag) {
+      steps = buildPresetSteps(presetFlag ?? "spec-to-pr", approverFlag);
+      railLine(`Pipeline   ${formatPipeline(steps, triggers)}`);
+    } else {
+      let building = true;
+      while (building) {
+        railLine(`Pipeline   ${formatPipeline(steps, triggers)}`);
+        const choices: Array<{ value: string; label: string; hint: string }> = [
+          {
+            value: "work",
+            label: "work",
+            hint: "AI agent (spec / plan / implement / review) or OCI container",
+          },
+          {
+            value: "approve",
+            label: "approve",
+            hint: "human checkpoint (Slack or CLI) with optional revise loopback",
+          },
+          {
+            value: "verify",
+            label: "verify",
+            hint: "out-of-band hidden holdout tests with bounded retry loop",
+          },
+          {
+            value: "factory",
+            label: "factory",
+            hint: "invoke another published oci:// or local factory as a node",
+          },
+        ];
+
+        if (steps.length > 0) {
+          choices.push(
+            { value: "undo", label: "undo", hint: `remove last step ("${steps[steps.length - 1]!.id}")` },
+            { value: "done", label: "done", hint: `finish workflow (${steps.length} step${steps.length === 1 ? "" : "s"})` },
+          );
+        }
+
+        const pick = await askVertical(
+          steps.length === 0 ? "Add your first step" : `Add step #${steps.length + 1} (or finish)`,
+          choices,
+          0,
+        );
+
+        if (pick === "done") {
+          building = false;
+          break;
+        }
+        if (pick === "undo") {
+          const removed = steps.pop();
+          if (removed) railLine(`${ui.dim(`removed "${removed.id}"`)}`);
+          continue;
+        }
+
+        if (pick === "work") {
+          const runner = await askInline<"agent" | "container">("Runner", [
+            { value: "agent", label: "ai agent", hint: `${agent} with a plain-English prompt` },
+            { value: "container", label: "oci image", hint: "run any oci:// container (/factory/in → /factory/out)" },
+          ]);
+
+          if (runner === "container") {
+            const id = slugify(await askText("Step ID", uniqueStepId("tool", steps)));
+            const image = await askText("OCI image ref", "oci://ghcr.io/my-org/tool:v1");
+            const outRaw = await askText("Output artifact(s)", "report");
+            const outputs = outRaw.split(",").map((s) => s.trim()).filter(Boolean);
+            steps.push({
+              id,
+              kind: "work",
+              sandbox: "default",
+              worker: image,
+              inputs: autoInputsForStep("container", steps),
+              outputs: outputs.length > 0 ? outputs : ["report"],
+            });
+            railLine(`${glyph.ok} Added work "${id}" (${image})`);
+          } else {
+            const suggestedId =
+              steps.length === 0
+                ? "spec"
+                : steps.some((s) => s.id === "implement")
+                  ? uniqueStepId("review", steps)
+                  : "implement";
+            const id = slugify(await askText("Step ID", suggestedId));
+            const defaultEdit = id === "implement" || id.startsWith("code") || id.startsWith("fix");
+            const access = await askInline<"read-only" | "edit-repo">(
+              "Access",
+              [
+                { value: "read-only", label: "read-only", hint: `cannot edit files · writes ${id}.md` },
+                { value: "edit-repo", label: "edit repo", hint: "edits workspace files · writes changes.patch" },
+              ],
+              defaultEdit ? 1 : 0,
+            );
+            const isReadOnly = access === "read-only";
+            const defaultPrompt = isReadOnly
+              ? `Inspect the task and upstream inputs read-only and produce a clear ${id}.md.`
+              : "Implement the task cleanly in the repository and run existing tests.";
+            const prompt = await askText("Prompt", defaultPrompt);
+            const outName = isReadOnly ? id : "changes";
+            steps.push({
+              id,
+              kind: "work",
+              sandbox: "default",
+              worker: "open-factory-coding-agent",
+              prompt,
+              inputs: autoInputsForStep(isReadOnly ? "spec" : "implement", steps),
+              outputs: [outName],
+            });
+            railLine(`${glyph.ok} Added work "${id}" (${access} → ${isReadOnly ? `${outName}.md` : "changes.patch"})`);
+          }
+        } else if (pick === "approve") {
+          const channel = await askInline<"slack-approval" | "manual-approval">("Channel", [
+            { value: "slack-approval", label: "slack-approval", hint: "Slack Block Kit card + zero-cost pause" },
+            { value: "manual-approval", label: "manual-approval", hint: "CLI / Studio pause & resume" },
+          ]);
+          const id = slugify(await askText("Step ID", uniqueStepId("clarify", steps)));
+          const prompt = await askText(
+            "Prompt",
+            "Review upstream output and approve with answers or request revisions",
+          );
+          let onReject: { loopTo: string; maxIterations: number } | undefined;
+          const upstreamProducers = steps.filter((s) => s.kind === "work" || s.kind === "factory");
+          if (upstreamProducers.length > 0) {
+            const loopTarget = await askInline(
+              "Revise loop",
+              [
+                ...upstreamProducers.map((s) => ({
+                  value: s.id,
+                  label: `↺ ${s.id}`,
+                  hint: `loop back to "${s.id}" when reviewer chooses --revise`,
+                })),
+                { value: "__none__", label: "none", hint: "rejection stops the run" },
+              ],
+              upstreamProducers.length - 1,
+            );
+            if (loopTarget !== "__none__") {
+              onReject = { loopTo: loopTarget, maxIterations: 3 };
+            }
+          }
+          steps.push({
+            id,
+            kind: "approve",
+            worker: channel,
+            prompt,
+            inputs: autoInputsForStep("approve", steps),
+            ...(onReject ? { onReject } : {}),
+          });
+          railLine(
+            `${glyph.ok} Added approve "${id}" (${channel}${onReject ? `, loopback → ${onReject.loopTo}` : ""})`,
+          );
+        } else if (pick === "verify") {
+          holdoutRunner = await askInline<TestRunnerChoice>(
+            "Test runner",
+            [
+              { value: "node", label: "node --test" },
+              { value: "pytest", label: "pytest" },
+              { value: "go", label: "go test" },
+              { value: "cargo", label: "cargo test" },
+            ],
+            holdoutRunner === "pytest" ? 1 : holdoutRunner === "go" ? 2 : holdoutRunner === "cargo" ? 3 : 0,
+          );
+          const id = slugify(await askText("Step ID", uniqueStepId("grade-holdout", steps)));
+          const verifyCount = steps.filter((s) => s.kind === "verify").length;
+          const holdoutRel = verifyCount === 0 ? "./holdout" : `./holdout-${id}`;
+
+          let onFailure: { loopTo: string; maxIterations: number } | undefined;
+          const upstreamWork = steps.filter((s) => s.kind === "work" || s.kind === "factory");
+          if (upstreamWork.length > 0) {
+            const loopTarget = await askInline(
+              "Retry loop",
+              [
+                ...upstreamWork.map((s) => ({
+                  value: s.id,
+                  label: `↺ ${s.id}`,
+                  hint: `retry "${s.id}" with sanitized failure feedback (max 3)`,
+                })),
+                { value: "__none__", label: "none", hint: "fail immediately without retry" },
+              ],
+              upstreamWork.length - 1,
+            );
+            if (loopTarget !== "__none__") {
+              onFailure = { loopTo: loopTarget, maxIterations: 3 };
+            }
+          }
+          steps.push({
+            id,
+            kind: "verify",
+            verifier: "testcontainers",
+            holdoutSuite: holdoutRel,
+            inputs: autoInputsForStep("verify", steps),
+            outputs: [],
+            ...(onFailure ? { onFailure } : {}),
+          });
+          railLine(
+            `${glyph.ok} Added verify "${id}" (${holdoutRunner}${onFailure ? `, loopback → ${onFailure.loopTo}` : ""})`,
+          );
+        } else if (pick === "factory") {
+          const id = slugify(await askText("Step ID", uniqueStepId("sub-factory", steps)));
+          const uses = await askText("Factory ref (oci://... or ./path/factory.yaml)", "oci://ghcr.io/my-org/sub-factory:v1");
+          const outRaw = await askText("Exported output(s)", "output");
+          const outputs = outRaw.split(",").map((s) => s.trim()).filter(Boolean);
+          steps.push({
+            id,
+            kind: "factory",
+            uses,
+            inputs: autoInputsForStep("factory", steps),
+            outputs: outputs.length > 0 ? outputs : ["output"],
+          });
+          railLine(`${glyph.ok} Added factory "${id}" (${uses})`);
+        }
+      }
+    }
+    railStepDone(4, TOTAL, "Workflow Steps", `${steps.length} step${steps.length === 1 ? "" : "s"}`);
+
+    // ── Step 5 of 5: Gate & End ──────────────────────────────────────────
+    railStepStart(5, TOTAL, "Gate & End");
+    const gateEngine: "builtin" | "opa-wasm" | "none" = nonInteractive
+      ? "builtin"
+      : await askInline<"builtin" | "opa-wasm" | "none">("Policy Gate", [
+          { value: "builtin", label: "builtin (YAML)", hint: "declarative rules over signed Ledger" },
+          { value: "opa-wasm", label: "opa-wasm", hint: "WebAssembly OPA Rego policy" },
+          { value: "none", label: "none", hint: "no exit gate" },
+        ]);
+
+    const endSelections = nonInteractive
+      ? (["github-pr-dry"] as Array<"github-pr-dry" | "github-pr-live" | "notify">)
+      : await askMulti<"github-pr-dry" | "github-pr-live" | "notify">("End actions (publishers)", [
+          { value: "github-pr-dry", label: "github-pr (dry-run)", hint: "local diff + signed audit bundle", selected: true },
+          { value: "github-pr-live", label: "github-pr (live)", hint: "push branch & open PR via gh CLI", selected: false },
+          { value: "notify", label: "notify", hint: "post completion summary to Slack or webhook", selected: false },
+        ]);
+
+    const publishers: PublisherConfig[] = [];
+    const gateName = "release-gate";
+    const reqGates = gateEngine !== "none" ? [gateName] : [];
+
+    if (endSelections.includes("github-pr-live")) {
+      const ghRepo = await askText("GitHub repo (org/name)", detected.githubRepo ?? "my-org/my-repo");
+      publishers.push({
+        name: "github-pr",
+        driver: "github-pr",
+        requireGates: reqGates,
+        options: { repo: ghRepo, base: "main", dryRun: false },
+      });
+    } else if (endSelections.includes("github-pr-dry")) {
+      publishers.push({
+        name: "github-pr",
+        driver: "github-pr",
+        requireGates: reqGates,
+        options: { dryRun: true },
+      });
+    }
+
+    if (endSelections.includes("notify")) {
+      publishers.push({
+        name: "notify",
+        driver: "notify",
+        requireGates: reqGates,
+        options: {},
+      });
+    }
+
+    // Progressive Slack credential setup only when Slack approval or notify was chosen
+    const usesSlack =
+      steps.some((s) => s.kind === "approve" && s.worker === "slack-approval") ||
+      endSelections.includes("notify");
     const envToSave: Record<string, string> = {};
     let slackTested = false;
 
-    const needsApproval = preset === "spec-to-pr" || preset === "plan-to-pr";
-    if (needsApproval && !nonInteractive && !flags.approver) {
-      const channel = await askHorizontal<"cli" | "slack">(
-        "3. Ask questions via",
-        [
-          { value: "cli", label: "✋ Terminal (CLI)", hint: "Pause & resume with `factory resume --answer`" },
-          { value: "slack", label: "💬 Slack", hint: "Posts a Slack card when it has questions, pauses at zero compute" },
-        ],
-      );
-      if (channel === "slack") {
-        approver = "slack-approval";
-        const slackMode = await askHorizontal<"webhook" | "bot" | "later">(
-          "   Slack setup",
-          [
-            {
-              value: "webhook",
-              label: "🔗 Webhook URL",
-              hint: "Fastest: api.slack.com/apps → Incoming Webhooks → Add to Channel",
-            },
-            { value: "bot", label: "🤖 Bot Token", hint: "SLACK_BOT_TOKEN (xoxb-...) + channel ID" },
-            { value: "later", label: "🧪 Dry-run for now", hint: "Configure later in `.env` or `factory studio`" },
-          ],
-        );
-
-        if (slackMode === "webhook") {
-          const url = await askText("   Paste SLACK_WEBHOOK_URL (or Enter to skip)", "");
-          if (url) {
-            envToSave.SLACK_WEBHOOK_URL = url;
-            const testNow = await askConfirm("   Send a test message to Slack now?", true);
-            if (testNow) {
-              const ping = await sendTestSlackPing({ webhookUrl: url, factoryName });
-              console.log(
-                `   ${ping.ok ? ui.green("✔") : ui.yellow("!")} ${ping.message}`,
-              );
-              slackTested = ping.ok;
-            }
-          }
-        } else if (slackMode === "bot") {
-          const token = await askText("   SLACK_BOT_TOKEN (xoxb-...)", "");
-          const chan = await askText("   SLACK_CHANNEL (e.g. C0123456)", "");
-          if (token) envToSave.SLACK_BOT_TOKEN = token;
-          if (chan) envToSave.SLACK_CHANNEL = chan;
-          if (token && chan) {
-            const testNow = await askConfirm("   Send a test message to Slack now?", true);
-            if (testNow) {
-              const ping = await sendTestSlackPing({
-                botToken: token,
-                channel: chan,
-                factoryName,
-              });
-              console.log(`   ${ping.ok ? ui.green("✔") : ui.yellow("!")} ${ping.message}`);
-              slackTested = ping.ok;
-            }
+    if (usesSlack && !nonInteractive) {
+      const slackSetup = await askInline<"webhook" | "later">("Slack URL", [
+        { value: "webhook", label: "paste now", hint: "saved safely to .env (gitignored)" },
+        { value: "later", label: "later in .env", hint: "uses dry-run until configured" },
+      ]);
+      if (slackSetup === "webhook") {
+        const url = await askText("SLACK_WEBHOOK_URL", "");
+        if (url) {
+          envToSave.SLACK_WEBHOOK_URL = url;
+          const pingNow = await askConfirm("Test Slack?", true);
+          if (pingNow) {
+            const res = await sendTestSlackPing({ webhookUrl: url, factoryName });
+            railLine(`${res.ok ? glyph.ok : glyph.warn} ${res.message}`);
+            slackTested = res.ok;
           }
         }
       }
     }
 
-    // Smart defaults (zero jargon questions — editable anytime in `factory studio`)
-    const agent: CodingAgentChoice =
-      typeof flags.agent === "string" ? (flags.agent as CodingAgentChoice) : detected.agent;
-    const sandboxDriver: SandboxDriverChoice =
-      typeof flags.sandbox === "string" ? (flags.sandbox as SandboxDriverChoice) : "local";
-    const maxCostUsd =
-      typeof flags["max-cost"] === "string" ? Number.parseFloat(flags["max-cost"]) || 5.0 : 5.0;
-    const enforceProxy = flags["no-proxy"] !== true;
-    const steps = buildPresetSteps(preset, approver);
+    railStepDone(
+      5,
+      TOTAL,
+      "Gate & End",
+      `${gateEngine === "none" ? "no gate" : `${gateEngine} gate`} · ${publishers.map((p) => p.name).join(" + ") || "no publisher"}`,
+    );
 
+    // ── Write files, validate, lock ──────────────────────────────────────
     await mkdir(outDir, { recursive: true });
     const createdFiles: string[] = [];
 
     for (const s of steps) {
       if (s.kind === "verify") {
         createdFiles.push(
-          ...(await createHoldoutFiles(outDir, s.holdoutSuite.replace(/^\.\//, ""), detected.testRunner)),
+          ...(await createHoldoutFiles(outDir, s.holdoutSuite.replace(/^\.\//, ""), holdoutRunner)),
         );
       }
     }
 
     const hasVerify = steps.some((s) => s.kind === "verify");
-    const gateName = "release-gate";
-    const gateManifest = defaultReleaseGate(
-      gateName,
-      "builtin",
-      hasVerify,
-      sandboxDriver === "docker" || sandboxDriver === "firecracker",
-    );
-    await mkdir(path.join(outDir, "gates"), { recursive: true });
-    await writeFile(
-      path.join(outDir, "gates", `${gateName}.yaml`),
-      stringifyYaml(gateManifest),
-      "utf8",
-    );
-    createdFiles.push(`gates/${gateName}.yaml`);
+    if (gateEngine !== "none") {
+      const gateManifest = defaultReleaseGate(
+        gateName,
+        gateEngine,
+        hasVerify,
+        sandboxDriver === "docker" || sandboxDriver === "firecracker",
+      );
+      await mkdir(path.join(outDir, "gates"), { recursive: true });
+      await writeFile(
+        path.join(outDir, "gates", `${gateName}.yaml`),
+        stringifyYaml(gateManifest),
+        "utf8",
+      );
+      createdFiles.push(`gates/${gateName}.yaml`);
+    }
 
     const manifest: FactoryManifest = {
       apiVersion: API_VERSION,
@@ -754,14 +1054,7 @@ export async function runInitCommand(
           steps,
         },
         triggers,
-        publishers: [
-          {
-            name: "github-pr",
-            driver: "github-pr",
-            requireGates: [gateName],
-            options: { dryRun: true },
-          },
-        ],
+        publishers,
       },
     };
 
@@ -776,7 +1069,7 @@ export async function runInitCommand(
           id: "task-001",
           type: "feature",
           title: `Starter task for ${factoryName}`,
-          description: "Describe what you want built or fixed (or pass --prompt / --issue).",
+          description: "Describe the requirement or bugfix here (or pass --prompt / --issue).",
           payload: {},
         },
         null,
@@ -786,7 +1079,6 @@ export async function runInitCommand(
     );
     createdFiles.push("task.json");
 
-    // Tailored .env.example + safe .env (gitignored!)
     const envKeys: Array<{ key: string; hint: string }> = [
       {
         key:
@@ -798,17 +1090,17 @@ export async function runInitCommand(
         hint: `Used by Control-Plane LLM Proxy (--proxy) for ${agent} (hard $${maxCostUsd} cap)`,
       },
     ];
-    if (approver === "slack-approval") {
+    if (usesSlack) {
       envKeys.push({
         key: "SLACK_WEBHOOK_URL",
-        hint: "Slack Incoming Webhook URL for human approval & Q&A cards",
+        hint: "Slack Incoming Webhook URL for approvals / end notifications",
       });
     }
     await writeDotEnvExample(outDir, envKeys);
     createdFiles.push(".env.example");
     if (Object.keys(envToSave).length > 0) {
       await upsertDotEnv(outDir, envToSave);
-      createdFiles.push(".env (gitignored)");
+      createdFiles.push(".env");
     }
 
     const errors = validateWorkflowGraph(manifest);
@@ -822,46 +1114,28 @@ export async function runInitCommand(
     await writeLockfile(path.join(outDir, "factory.lock"), lock);
     createdFiles.push("factory.lock");
 
-    const relOut = path.relative(process.cwd(), outDir) || ".";
     const relYaml = path.join(relOut, "factory.yaml");
-
-    console.log(
-      "\n" +
-        renderBox([
-          `${ui.green("✅ Ready!")} ${ui.bold(relOut + "/")} ${ui.dim(`(${agent} · ${sandboxDriver} · $${maxCostUsd} proxy cap)`)}`,
-          "",
-          formatPipeline(steps, triggers),
-        ]).join("\n"),
-    );
-
-    console.log(`\n${ui.bold("Readiness checklist:")}`);
-    console.log(
-      `  ${detected.agentInstalled ? ui.green("✔") : ui.yellow("○")} ${agent} CLI ${detected.agentInstalled ? "detected" : "not found on PATH"}`,
-    );
-    if (approver === "slack-approval") {
-      const hasSlack = Boolean(envToSave.SLACK_WEBHOOK_URL || envToSave.SLACK_BOT_TOKEN || detected.hasSlackEnv);
-      console.log(
-        `  ${hasSlack ? ui.green("✔") : ui.yellow("○")} Slack approval ${slackTested ? "connected & tested" : hasSlack ? "configured in .env" : "dry-run (add SLACK_WEBHOOK_URL in .env or Studio)"}`,
-      );
-    }
-    console.log(`  ${ui.green("✔")} Validated & locked (${createdFiles.join(", ")})`);
-
-    console.log(`\n${ui.bold("Next:")}`);
-    console.log(`  ${ui.cyan(`npm run factory -- studio -f ${relYaml}`)}   ${ui.dim("# open Visual Studio in browser")}`);
-    console.log(
-      `  ${ui.cyan(`npm run factory -- run -f ${relYaml} --prompt "Your task" --repo <git-repo>`)}`,
-    );
+    const details: Array<[string, string]> = [
+      ["Pipeline", formatPipeline(steps, triggers)],
+      ["Files", createdFiles.join(", ")],
+      [
+        "Ready",
+        `${detected.agentInstalled ? `${agent} CLI ok` : `${agent} CLI not found`}${usesSlack ? ` · Slack ${slackTested ? "tested" : envToSave.SLACK_WEBHOOK_URL ? "in .env" : "dry-run"}` : ""}`,
+      ],
+      ["Run", ui.cyan(`npm run factory -- run -f ${relYaml} --prompt "..." --repo <git-repo>`)],
+      ["Studio", ui.cyan(`npm run factory -- studio -f ${relYaml} --open`)],
+    ];
     if (primaryTrigger.type !== "manual") {
-      console.log(
-        `  ${ui.cyan(`npm run factory -- watch -f ${relYaml} --repo <git-repo> --prevent-sleep`)}`,
-      );
+      details.push([
+        "Watch",
+        ui.cyan(`npm run factory -- watch -f ${relYaml} --repo <git-repo> --prevent-sleep`),
+      ]);
     }
-    console.log("");
-
+    railOutro(`Created ${relOut}/`, details);
     return 0;
   } catch (err) {
     if (err instanceof PromptCancelledError) {
-      console.log(ui.yellow("\nCancelled."));
+      console.log(`${glyph.railEnd}  ${ui.dim("cancelled")}\n`);
       return 130;
     }
     throw err;
@@ -869,7 +1143,7 @@ export async function runInitCommand(
 }
 
 /**
- * `factory add [trigger|step|approve|verifier|gate|hook] [name] [-f factory.yaml]`
+ * `factory add [trigger|step|approve|verifier|factory|gate|hook] [name] [-f factory.yaml]`
  */
 export async function runAddCommand(
   positionals: string[],
@@ -896,21 +1170,25 @@ export async function runAddCommand(
       manifest.config.sandboxes[defaultSandboxKey] = makeSandboxConfig("local", "claude");
     }
 
-    console.log(`\n${ui.dim("Current:")} ${formatPipeline(steps, triggers)}\n`);
+    railIntro("open-factory", `add to ${path.relative(process.cwd(), factoryPath) || "factory.yaml"}`);
+    railLine(`Current   ${formatPipeline(steps, triggers)}`);
 
     let sub = positionals[0];
     if (!sub) {
       if (nonInteractive) {
-        console.error("Usage: factory add <trigger|step|approve|verifier|gate|hook> [name] -f <factory.yaml>");
+        console.error(
+          "Usage: factory add <trigger|step|approve|verifier|factory|gate|hook> [name] -f <factory.yaml>",
+        );
         return 1;
       }
-      sub = await askHorizontal("Add", [
-        { value: "trigger", label: "⚡ Trigger", hint: "github-issue-labeled, webhook, cron, manual" },
-        { value: "step", label: "🤖 AI Step", hint: "spec, plan, implement, or review" },
-        { value: "approve", label: "💬 Approve", hint: "slack-approval or manual-approval pause" },
-        { value: "verifier", label: "🧪 Holdout", hint: "out-of-band test verifier + retry loop" },
-        { value: "gate", label: "🛡️ Gate", hint: "builtin or opa-wasm policy" },
-        { value: "hook", label: "🪝 Webhook", hint: "lifecycle webhook notification" },
+      sub = await askVertical("What would you like to add?", [
+        { value: "trigger", label: "trigger", hint: "manual, github-issue, webhook, or cron" },
+        { value: "step", label: "work", hint: "AI agent (spec / plan / implement / review)" },
+        { value: "approve", label: "approve", hint: "human checkpoint (Slack or CLI) + optional revise loop" },
+        { value: "verifier", label: "verify", hint: "out-of-band hidden holdout tests + retry loop" },
+        { value: "factory", label: "factory", hint: "compose another oci:// or local factory" },
+        { value: "gate", label: "gate", hint: "builtin YAML or opa-wasm policy gate" },
+        { value: "hook", label: "hook", hint: "lifecycle webhook notification" },
       ]);
     }
 
@@ -923,29 +1201,39 @@ export async function runAddCommand(
           ? (nameArg as TriggerKindChoice)
           : undefined;
       triggers.push(await promptForTrigger(nonInteractive, triggerFlag, flags));
-    } else if (sub === "step") {
-      type StepRole = "spec" | "plan" | "implement" | "review";
-      const validRoles: StepRole[] = ["spec", "plan", "implement", "review"];
-      const role: StepRole =
-        typeof flags.mode === "string" && validRoles.includes(flags.mode as StepRole)
-          ? (flags.mode as StepRole)
+    } else if (sub === "step" || sub === "work") {
+      const id = slugify(
+        nameArg ?? (nonInteractive ? uniqueStepId("implement", steps) : await askText("Step ID", uniqueStepId("review", steps))),
+      );
+      const isReadOnly =
+        flags["read-only"] === true ||
+        flags.mode === "spec" ||
+        flags.mode === "plan" ||
+        flags.mode === "review"
+          ? true
           : nonInteractive
-            ? "implement"
-            : await askHorizontal<StepRole>("AI Role", [
-                { value: "spec", label: "📄 Spec", hint: "drafts spec.md + clarifying questions" },
-                { value: "plan", label: "📋 Plan", hint: "read-only file-by-file plan.md" },
-                { value: "implement", label: "🤖 Implement", hint: "edits repo → changes.patch" },
-                { value: "review", label: "🔍 Review", hint: "read-only code & security review.md" },
-              ]);
-      const id = slugify(nameArg ?? uniqueStepId(role, steps));
-      const outName = role === "implement" ? "changes" : role;
+            ? id !== "implement"
+            : (await askInline<"read-only" | "edit-repo">("Access", [
+                { value: "read-only", label: "read-only", hint: `writes ${id}.md` },
+                { value: "edit-repo", label: "edit repo", hint: "writes changes.patch" },
+              ])) === "read-only";
+      const defaultPrompt = isReadOnly
+        ? `Inspect the task and upstream inputs read-only and produce ${id}.md.`
+        : "Implement the task cleanly in the repository and run existing tests.";
+      const prompt =
+        typeof flags.prompt === "string"
+          ? flags.prompt
+          : nonInteractive
+            ? defaultPrompt
+            : await askText("Prompt", defaultPrompt);
+      const outName = isReadOnly ? id : "changes";
       steps.push({
         id,
         kind: "work",
         sandbox: defaultSandboxKey,
         worker: "open-factory-coding-agent",
-        command: ["--mode", role],
-        inputs: autoInputsForStep(role, steps),
+        prompt,
+        inputs: autoInputsForStep(isReadOnly ? "spec" : "implement", steps),
         outputs: [outName],
       });
     } else if (sub === "approve") {
@@ -956,29 +1244,31 @@ export async function runAddCommand(
             ? "manual-approval"
             : nonInteractive
               ? "slack-approval"
-              : await askHorizontal("Channel", [
-                  { value: "slack-approval", label: "💬 Slack", hint: "Slack Block Kit card + Q&A resume" },
-                  { value: "manual-approval", label: "✋ CLI", hint: "`factory resume --answer`" },
+              : await askInline("Channel", [
+                  { value: "slack-approval", label: "slack-approval" },
+                  { value: "manual-approval", label: "manual-approval" },
                 ]);
-      const id = slugify(nameArg ?? uniqueStepId("approve-plan", steps));
+      const id = slugify(nameArg ?? uniqueStepId("clarify", steps));
       const prompt =
         typeof flags.prompt === "string"
           ? flags.prompt
-          : "Review upstream artifacts and reply with approval or answers";
+          : "Review upstream output and approve or request revisions";
+      const lastProducer = [...steps].reverse().find((s) => s.kind === "work" || s.kind === "factory");
       steps.push({
         id,
         kind: "approve",
         worker: channel,
         prompt,
         inputs: autoInputsForStep("approve", steps),
+        ...(lastProducer ? { onReject: { loopTo: lastProducer.id, maxIterations: 3 } } : {}),
       });
-    } else if (sub === "verifier") {
+    } else if (sub === "verifier" || sub === "verify") {
       const runner: TestRunnerChoice =
         typeof flags.runner === "string"
           ? (flags.runner as TestRunnerChoice)
           : nonInteractive
             ? "node"
-            : await askHorizontal<TestRunnerChoice>("Runner", [
+            : await askInline<TestRunnerChoice>("Runner", [
                 { value: "node", label: "node --test" },
                 { value: "pytest", label: "pytest" },
                 { value: "go", label: "go test" },
@@ -987,7 +1277,7 @@ export async function runAddCommand(
       const id = slugify(nameArg ?? uniqueStepId("grade-holdout", steps));
       const holdoutRel = existsSync(path.join(baseDir, "holdout")) ? `./holdout-${id}` : "./holdout";
       await createHoldoutFiles(baseDir, holdoutRel, runner);
-      const lastWork = [...steps].reverse().find((s) => s.kind === "work");
+      const lastWork = [...steps].reverse().find((s) => s.kind === "work" || s.kind === "factory");
       steps.push({
         id,
         kind: "verify",
@@ -997,15 +1287,37 @@ export async function runAddCommand(
         outputs: [],
         ...(lastWork ? { onFailure: { loopTo: lastWork.id, maxIterations: 3 } } : {}),
       });
+    } else if (sub === "factory") {
+      const id = slugify(nameArg ?? uniqueStepId("sub-factory", steps));
+      const uses =
+        typeof flags.uses === "string"
+          ? flags.uses
+          : nonInteractive
+            ? "oci://ghcr.io/my-org/sub-factory:v1"
+            : await askText("Factory ref (oci://... or ./path/factory.yaml)", "oci://ghcr.io/my-org/sub-factory:v1");
+      const rawOuts =
+        typeof flags.outputs === "string"
+          ? flags.outputs
+          : nonInteractive
+            ? "output"
+            : await askText("Exported output(s)", "output");
+      const outputs = rawOuts.split(",").map((s) => s.trim()).filter(Boolean);
+      steps.push({
+        id,
+        kind: "factory",
+        uses,
+        inputs: autoInputsForStep("factory", steps),
+        outputs: outputs.length > 0 ? outputs : ["output"],
+      });
     } else if (sub === "gate") {
       const engine: "builtin" | "opa-wasm" =
         flags.engine === "opa-wasm"
           ? "opa-wasm"
           : flags.engine === "builtin" || nonInteractive
             ? "builtin"
-            : await askHorizontal("Gate", [
-                { value: "builtin", label: "🛡️ Builtin YAML", hint: "declarative rules" },
-                { value: "opa-wasm", label: "🛡️ OPA WASM", hint: "compiled Rego policy" },
+            : await askInline("Engine", [
+                { value: "builtin", label: "builtin (YAML)" },
+                { value: "opa-wasm", label: "opa-wasm" },
               ]);
       const gateName = slugify(nameArg ?? "security-gate");
       const gateManifest = defaultReleaseGate(
@@ -1038,12 +1350,12 @@ export async function runAddCommand(
           ? (nameArg as keyof HooksConfig)
           : nonInteractive
             ? "onAwaitingHuman"
-            : await askHorizontal("Event", [
-                { value: "onAwaitingHuman", label: "⏸️ onAwaitingHuman" },
-                { value: "onGateDeny", label: "🛡️ onGateDeny" },
-                { value: "onFailure", label: "❌ onFailure" },
-                { value: "afterRun", label: "✅ afterRun" },
-                { value: "onRetry", label: "🔁 onRetry" },
+            : await askInline("Event", [
+                { value: "onAwaitingHuman", label: "onAwaitingHuman" },
+                { value: "onGateDeny", label: "onGateDeny" },
+                { value: "onFailure", label: "onFailure" },
+                { value: "afterRun", label: "afterRun" },
+                { value: "onRetry", label: "onRetry" },
               ]);
       const url =
         typeof flags.webhook === "string"
@@ -1055,7 +1367,9 @@ export async function runAddCommand(
       if (!manifest.config.hooks) manifest.config.hooks = emptyHooksConfig();
       manifest.config.hooks[ev].push({ name: hookName, webhook: url, continueOnError: true });
     } else {
-      console.error(`Unknown \`factory add\` target "${sub}". Expected: trigger, step, approve, verifier, gate, or hook.`);
+      console.error(
+        `Unknown \`factory add\` target "${sub}". Expected: trigger, step, approve, verifier, factory, gate, or hook.`,
+      );
       return 1;
     }
 
@@ -1073,18 +1387,13 @@ export async function runAddCommand(
       await writeLockfile(lockPath, lock);
     }
 
-    console.log(
-      "\n" +
-        renderBox([
-          `${ui.green("✔ Updated")} ${ui.bold(path.relative(process.cwd(), factoryPath) || "factory.yaml")}`,
-          formatPipeline(manifest.config.workflow.steps, triggers),
-        ]).join("\n") +
-        "\n",
-    );
+    railOutro(`Updated ${path.relative(process.cwd(), factoryPath) || "factory.yaml"}`, [
+      ["Pipeline", formatPipeline(manifest.config.workflow.steps, triggers)],
+    ]);
     return 0;
   } catch (err) {
     if (err instanceof PromptCancelledError) {
-      console.log(ui.yellow("\nCancelled."));
+      console.log(`${glyph.railEnd}  ${ui.dim("cancelled")}\n`);
       return 130;
     }
     throw err;
@@ -1101,77 +1410,59 @@ async function checkBinary(bin: string, args: string[]): Promise<string | undefi
 }
 
 /**
- * `factory doctor` — inspects local runtimes, coding agent CLIs, Docker, GitHub CLI, and v0.5 env vars.
+ * `factory doctor` — minimalist environment check.
  */
 export async function runDoctorCommand(): Promise<number> {
-  console.log(`\n${ui.bold("🩺 Open Factory Doctor")} ${ui.dim("(environment check)")}\n`);
+  railIntro("open-factory", "environment check");
 
   const row = (ok: boolean, name: string, detail: string) => {
-    const icon = ok ? ui.green("✔") : ui.yellow("○");
-    console.log(`  ${icon} ${name.padEnd(22)} ${ok ? detail : ui.dim(detail)}`);
+    const mark = ok ? glyph.radioOn : glyph.radioOff;
+    railLine(`${mark} ${name.padEnd(20)} ${ok ? detail : ui.dim(detail)}`);
   };
 
   const nodeMajor = Number.parseInt(process.versions.node.split(".")[0] ?? "0", 10);
-  row(
-    nodeMajor >= 22,
-    "Node.js",
-    `v${process.versions.node} ${nodeMajor >= 22 ? "(required >= 22)" : "(upgrade to >= 22!)"}`,
-  );
+  row(nodeMajor >= 22, "node", `v${process.versions.node} ${nodeMajor >= 22 ? "(ok)" : "(requires >= 22)"}`);
 
   const gitVer = await checkBinary("git", ["--version"]);
   row(Boolean(gitVer), "git", gitVer ?? "not found");
 
   const dockerVer = await checkBinary("docker", ["info", "--format", "{{.ServerVersion}}"]);
-  row(
-    Boolean(dockerVer),
-    "Docker daemon",
-    dockerVer ? `v${dockerVer} (SLSA L3 ready)` : "not running (local sandbox still works)",
-  );
+  row(Boolean(dockerVer), "docker", dockerVer ? `v${dockerVer} (SLSA L3 ready)` : "daemon not running");
 
   const ghVer = await checkBinary("gh", ["--version"]);
-  row(
-    Boolean(ghVer),
-    "GitHub CLI (gh)",
-    ghVer ?? "not installed (PR publisher uses dry-run or GITHUB_TOKEN)",
-  );
+  row(Boolean(ghVer), "gh", ghVer ?? "not installed");
 
   const claudeVer = await checkBinary("claude", ["--version"]);
-  row(Boolean(claudeVer), "Claude Code CLI", claudeVer ?? "not installed");
+  row(Boolean(claudeVer), "claude", claudeVer ?? "not installed");
 
   const codexVer = await checkBinary("codex", ["--version"]);
-  row(Boolean(codexVer), "Codex CLI", codexVer ?? "not installed");
+  row(Boolean(codexVer), "codex", codexVer ?? "not installed");
 
   const geminiVer = await checkBinary("gemini", ["--version"]);
-  row(Boolean(geminiVer), "Gemini CLI", geminiVer ?? "not installed");
+  row(Boolean(geminiVer), "gemini", geminiVer ?? "not installed");
 
   const cosignVer = await checkBinary("cosign", ["version"]);
-  row(Boolean(cosignVer), "Cosign CLI", cosignVer ? "installed" : "not installed (optional: --verify-cosign)");
+  row(Boolean(cosignVer), "cosign", cosignVer ? "installed" : "not installed");
 
   if (process.platform === "darwin") {
     const caffeinateOk = Boolean(await checkBinary("which", ["caffeinate"]));
-    row(caffeinateOk, "macOS caffeinate", caffeinateOk ? "available (`factory watch --prevent-sleep`)" : "not found");
+    row(caffeinateOk, "caffeinate", caffeinateOk ? "available (--prevent-sleep)" : "not found");
   }
 
-  console.log(`\n${ui.bold("  Optional Integrations (env):")}`);
-  row(Boolean(process.env.ANTHROPIC_API_KEY), "ANTHROPIC_API_KEY", process.env.ANTHROPIC_API_KEY ? "set (used by --proxy)" : "not set");
-  row(Boolean(process.env.OPENAI_API_KEY), "OPENAI_API_KEY", process.env.OPENAI_API_KEY ? "set (used by --proxy)" : "not set");
-  row(Boolean(process.env.GEMINI_API_KEY), "GEMINI_API_KEY", process.env.GEMINI_API_KEY ? "set (used by --proxy)" : "not set");
+  railLine();
+  row(Boolean(process.env.ANTHROPIC_API_KEY), "ANTHROPIC_API_KEY", process.env.ANTHROPIC_API_KEY ? "set" : "not set");
+  row(Boolean(process.env.OPENAI_API_KEY), "OPENAI_API_KEY", process.env.OPENAI_API_KEY ? "set" : "not set");
+  row(Boolean(process.env.GEMINI_API_KEY), "GEMINI_API_KEY", process.env.GEMINI_API_KEY ? "set" : "not set");
   row(
     Boolean(process.env.SLACK_WEBHOOK_URL || (process.env.SLACK_BOT_TOKEN && process.env.SLACK_CHANNEL)),
-    "Slack Approval",
-    process.env.SLACK_WEBHOOK_URL
-      ? "SLACK_WEBHOOK_URL set"
-      : process.env.SLACK_BOT_TOKEN
-        ? "SLACK_BOT_TOKEN set"
-        : "not set (uses dry-run preview)",
+    "Slack",
+    process.env.SLACK_WEBHOOK_URL ? "SLACK_WEBHOOK_URL set" : process.env.SLACK_BOT_TOKEN ? "SLACK_BOT_TOKEN set" : "not set (dry-run)",
   );
   row(
     Boolean(process.env.FACTORY_CAS_S3_BUCKET),
-    "S3 Remote CAS",
-    process.env.FACTORY_CAS_S3_BUCKET
-      ? `bucket=${process.env.FACTORY_CAS_S3_BUCKET}`
-      : "not set (uses local .factory/cas)",
+    "S3 CAS",
+    process.env.FACTORY_CAS_S3_BUCKET ? `bucket=${process.env.FACTORY_CAS_S3_BUCKET}` : "local .factory/cas",
   );
-  console.log("");
+  console.log(`${glyph.railEnd}  ${ui.dim("done")}\n`);
   return 0;
 }

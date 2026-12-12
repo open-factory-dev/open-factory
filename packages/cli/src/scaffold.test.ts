@@ -52,12 +52,113 @@ describe("3-Question Scaffolder (spec-to-pr, auto-detect, .env)", () => {
       );
       const specStep = parsed.config.workflow.steps[0];
       assert.equal(specStep?.kind, "work");
-      assert.deepEqual(specStep?.command, ["--mode", "spec"]);
+      assert.equal(specStep?.command, undefined);
+      assert.ok(typeof specStep?.prompt === "string" && specStep.prompt.length > 0);
+      assert.deepEqual(specStep?.outputs, ["spec"]);
 
       const envExample = await readFile(path.join(targetDir, ".env.example"), "utf8");
       assert.ok(envExample.includes("SLACK_WEBHOOK_URL"));
       assert.equal(await runCli(["validate", "-f", path.join(targetDir, "factory.yaml")]), 0);
     } finally {
+      await rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("scaffolded bugfix factory actually executes end-to-end through coding-agent, holdout verify, release-gate, and dry-run PR", async () => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), "of-scaffold-e2e-"));
+    const targetDir = path.join(tmpDir, "e2e-bugfix");
+    const stateDir = path.join(tmpDir, ".factory");
+    const sampleRepo = path.resolve(
+      process.cwd(),
+      "examples/real-bugfix-factory/sample-app",
+    );
+
+    const prevCmd = process.env.FACTORY_AGENT_CMD;
+    process.env.FACTORY_AGENT_CMD = 'echo \'{"model":"mock-cli","costUsd":0.01}\'';
+
+    try {
+      assert.equal(
+        await runCli([
+          "init",
+          targetDir,
+          "--preset",
+          "bugfix",
+          "--agent",
+          "command",
+          "--no-proxy",
+          "--yes",
+        ]),
+        0,
+      );
+
+      // Run the generated factory verbatim (including its generated holdout/ & gates/release-gate.yaml!)
+      const code = await runCli([
+        "run",
+        "-f",
+        path.join(targetDir, "factory.yaml"),
+        "--prompt",
+        "Verify scaffolded pipeline runs cleanly",
+        "--repo",
+        sampleRepo,
+        "--frozen-lockfile",
+        "--state-dir",
+        stateDir,
+      ]);
+      assert.equal(code, 0);
+    } finally {
+      if (prevCmd === undefined) delete process.env.FACTORY_AGENT_CMD;
+      else process.env.FACTORY_AGENT_CMD = prevCmd;
+      await rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("scaffolded minimal spec factory infers read-only mode from prompt + outputs without --mode", async () => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), "of-scaffold-spec-run-"));
+    const targetDir = path.join(tmpDir, "spec-only");
+    const stateDir = path.join(tmpDir, ".factory");
+    const sampleRepo = path.resolve(
+      process.cwd(),
+      "examples/real-bugfix-factory/sample-app",
+    );
+
+    const prevCmd = process.env.FACTORY_AGENT_CMD;
+    process.env.FACTORY_AGENT_CMD = 'echo "# Generated Spec\n\nAll inferred from prompt + outputs."';
+
+    try {
+      assert.equal(
+        await runCli([
+          "init",
+          targetDir,
+          "--preset",
+          "minimal",
+          "--agent",
+          "command",
+          "--no-proxy",
+          "--yes",
+        ]),
+        0,
+      );
+
+      const rawYaml = await readFile(path.join(targetDir, "factory.yaml"), "utf8");
+      assert.equal(rawYaml.includes("--mode"), false);
+      assert.ok(rawYaml.includes("prompt:"));
+
+      const code = await runCli([
+        "run",
+        "-f",
+        path.join(targetDir, "factory.yaml"),
+        "--prompt",
+        "Draft spec for pricing fix",
+        "--repo",
+        sampleRepo,
+        "--frozen-lockfile",
+        "--state-dir",
+        stateDir,
+      ]);
+      assert.equal(code, 0);
+    } finally {
+      if (prevCmd === undefined) delete process.env.FACTORY_AGENT_CMD;
+      else process.env.FACTORY_AGENT_CMD = prevCmd;
       await rm(tmpDir, { recursive: true, force: true });
     }
   });
@@ -101,7 +202,7 @@ describe("3-Question Scaffolder (spec-to-pr, auto-detect, .env)", () => {
         0,
       );
       assert.equal(
-        await runCli(["add", "step", "review", "-f", factoryYaml, "--mode", "review", "--yes"]),
+        await runCli(["add", "step", "review", "-f", factoryYaml, "--read-only", "--yes"]),
         0,
       );
       assert.equal(
@@ -220,7 +321,8 @@ describe("Local Web Visual Studio (factory studio)", () => {
       assert.equal(saveRes.status, 200);
       const saved = (await saveRes.json()) as { ok: boolean; yaml: string };
       assert.equal(saved.ok, true);
-      assert.ok(saved.yaml.includes("--prompt-file"));
+      assert.ok(saved.yaml.includes("prompt: ./prompts/spec.md"));
+      assert.equal(saved.yaml.includes("--mode"), false);
       assert.equal(existsSync(path.join(tmpDir, "prompts/spec.md")), true);
       assert.equal(existsSync(path.join(tmpDir, ".env")), true);
       // Verify Slack secret is NEVER written into factory.yaml!

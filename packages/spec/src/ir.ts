@@ -109,6 +109,8 @@ export const WorkStepSchema = z.object({
   kind: z.literal("work"),
   sandbox: z.string().min(1),
   worker: z.string().min(1),
+  prompt: z.string().optional(),
+  readOnly: z.boolean().optional(),
   command: z.array(z.string()).optional(),
   inputs: z.array(z.string()).default([]),
   outputs: z.array(z.string()).default([]),

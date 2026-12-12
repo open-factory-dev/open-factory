@@ -323,6 +323,7 @@ export async function runCodingAgentWorker(params: {
   outputDir: string;
   iteration?: number;
   mode?: AgentMode;
+  readOnly?: boolean;
   agent?: AgentBackend;
   agentCmd?: string;
   model?: string;
@@ -332,10 +333,41 @@ export async function runCodingAgentWorker(params: {
   const iteration = params.iteration ?? Number(process.env.FACTORY_ITERATION ?? "1");
   const validModes: AgentMode[] = ["spec", "plan", "implement", "review", "custom"];
   const envMode = process.env.FACTORY_MODE as AgentMode | undefined;
+  const declaredOutputs = (process.env.FACTORY_STEP_OUTPUTS ?? "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const firstOutput = declaredOutputs[0];
+  const outputsSuggestPatch =
+    declaredOutputs.length === 0 ||
+    declaredOutputs.some((o) => o === "changes" || o === "patch" || o.endsWith(".patch") || o.endsWith(".diff"));
+
+  // Determine read-only vs repo-edit cleanly without requiring --mode:
+  // 1) Explicit readOnly flag/env, 2) Legacy --mode / FACTORY_MODE, 3) Inferred from declared outputs
+  const explicitMode = params.mode ?? (envMode && validModes.includes(envMode) ? envMode : undefined);
+  const envReadOnly = process.env.FACTORY_READ_ONLY;
+  const readOnly: boolean =
+    params.readOnly !== undefined
+      ? params.readOnly
+      : envReadOnly === "true"
+        ? true
+        : envReadOnly === "false"
+          ? false
+          : explicitMode
+            ? isReadOnlyMode(explicitMode)
+            : !outputsSuggestPatch;
+
   const mode: AgentMode =
-    params.mode ??
-    (envMode && validModes.includes(envMode) ? envMode : "implement");
-  const readOnly = isReadOnlyMode(mode);
+    explicitMode ??
+    (!readOnly
+      ? "implement"
+      : firstOutput === "spec"
+        ? "spec"
+        : firstOutput === "plan"
+          ? "plan"
+          : firstOutput === "review"
+            ? "review"
+            : "custom");
 
   const taskPath = path.join(params.inputDir, "task.json");
   const repoBundlePath = path.join(params.inputDir, "repo.bundle");
@@ -393,11 +425,28 @@ export async function runCodingAgentWorker(params: {
     extraArtifacts,
   };
 
+  const promptBaseDir = process.env.FACTORY_WORKSPACE_ROOT ?? process.cwd();
   const promptFileRef = params.promptFile ?? process.env.FACTORY_PROMPT_FILE;
-  const customInstructions =
-    promptFileRef && existsSync(path.resolve(process.cwd(), promptFileRef))
-      ? await readFile(path.resolve(process.cwd(), promptFileRef), "utf8")
-      : undefined;
+  const stepPrompt = process.env.FACTORY_STEP_PROMPT?.trim();
+
+  let customInstructions: string | undefined;
+  if (promptFileRef) {
+    const resolvedPromptPath = path.resolve(promptBaseDir, promptFileRef);
+    if (existsSync(resolvedPromptPath)) {
+      customInstructions = await readFile(resolvedPromptPath, "utf8");
+    }
+  } else if (stepPrompt) {
+    // Allow step.prompt to be either a relative file path (./prompts/spec.md) or plain-English inline text
+    const looksLikePath =
+      stepPrompt.startsWith("./") ||
+      stepPrompt.startsWith("../") ||
+      stepPrompt.startsWith("/");
+    if (looksLikePath && existsSync(path.resolve(promptBaseDir, stepPrompt))) {
+      customInstructions = await readFile(path.resolve(promptBaseDir, stepPrompt), "utf8");
+    } else {
+      customInstructions = stepPrompt;
+    }
+  }
 
   const prompt =
     mode === "spec"
@@ -516,8 +565,15 @@ export async function runCodingAgentWorker(params: {
 
     let outputPath: string;
     let changedFiles: string[] = [];
+    const inferredReadOnlyFile = firstOutput
+      ? firstOutput.includes(".")
+        ? firstOutput
+        : `${firstOutput}.md`
+      : defaultOutputFileForMode(mode);
     const targetFileName =
-      params.outputFile ?? process.env.FACTORY_OUTPUT_FILE ?? defaultOutputFileForMode(mode);
+      params.outputFile ??
+      process.env.FACTORY_OUTPUT_FILE ??
+      (readOnly ? inferredReadOnlyFile : "changes.patch");
 
     if (readOnly) {
       const workspaceOutFile = path.join(repoDir, targetFileName);

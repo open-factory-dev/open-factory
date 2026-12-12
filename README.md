@@ -175,11 +175,11 @@ npm run build
 npm test
 ```
 
-### 0. Build Your Own Factory in 30 Seconds (`factory init` or `factory studio`)
-Auto-detects your coding agent (`claude`/`codex`/`gemini`), git repo, and test runner in 3 plain-English questions—or launch the local **Visual Web Studio** in your browser to click together `work`, `approve` (with Slack test ping & revise loopback), `verify`, `factory` (composable OCI sub-factories), `Gate`, and `github-pr` / `notify` end nodes:
+### 0. Build Your Own Factory Step by Step (`factory init` or `factory studio`)
+Auto-detects your coding agent (`claude`/`codex`/`gemini`), git repo, and test runner in a clean 5-step guided CLI flow—or launch the local **Visual Web Studio** in your browser to assemble `work` (plain-English `prompt:` + automatic read-only vs. repo-edit inference from `outputs:`), `approve` (Slack/CLI with revise loopback), `verify`, `factory` (composable OCI sub-factories), `Gate`, and `github-pr` / `notify` end nodes:
 
 ```bash
-# 3-question interactive CLI scaffolder (generates factory.yaml, .env.example, factory.lock)
+# 5-step interactive CLI scaffolder (generates factory.yaml, .env.example, factory.lock)
 npm run factory -- init ./my-factory
 
 # Open Visual Web Studio in your browser (http://127.0.0.1:4321)
@@ -251,14 +251,14 @@ npm run factory -- run \
 
 [`@open-factory/worker-coding-agent`](./plugins/worker-coding-agent) (`open-factory-coding-agent` CLI) wraps multiple coding harnesses behind the uniform `/factory/in` → `/factory/out` contract. Select the backend with `FACTORY_AGENT` (or `task.payload.agent` / `--agent`):
 
-| Agent (`FACTORY_AGENT`) | CLI Invoked | Modes Supported | Usage & Trace Captured | Auth / Env Vars |
+| Agent (`FACTORY_AGENT`) | CLI Invoked | Access Modes | Usage & Trace Captured | Auth / Env Vars |
 | :--- | :--- | :--- | :--- | :--- |
-| **`claude`** *(default)* | `claude -p --output-format json` | `spec`, `plan`, `review`, `custom` (`Read,Glob,Grep` read-only) & `implement` (`acceptEdits`) | Exact `model`, `promptHash`, `num_turns`, input/output tokens, `costUsd` | `claude.ai` login, `ANTHROPIC_API_KEY`, Bedrock/Vertex (`ANTHROPIC_*`, `CLAUDE_*`, `AWS_*`, `VERTEX_*`) |
-| **`codex`** | `codex exec` | `spec`, `plan`, `review`, `custom` & `implement` (`--full-auto`) | `model`, `promptHash`, changed files | `OPENAI_API_KEY` / Codex login |
-| **`gemini`** | `gemini -p` | `spec`, `plan`, `review`, `custom` & `implement` | `model`, `promptHash`, changed files | `GEMINI_API_KEY` / Gemini login |
-| **`command`** | `/bin/sh -c "$FACTORY_AGENT_CMD"` | `spec`, `plan`, `review`, `custom` & `implement` | Optional last-line JSON `{ model, toolCalls, costUsd }` + `promptHash` | Any custom script, local Ollama wrapper, or deterministic test harness |
+| **`claude`** *(default)* | `claude -p --output-format json` | Read-only (`Read,Glob,Grep` when `outputs: [spec\|plan\|review\|...]`) & Repo-edit (`acceptEdits` when `outputs: [changes]`) | Exact `model`, `promptHash`, `num_turns`, input/output tokens, `costUsd` | `claude.ai` login, `ANTHROPIC_API_KEY`, Bedrock/Vertex (`ANTHROPIC_*`, `CLAUDE_*`, `AWS_*`, `VERTEX_*`) |
+| **`codex`** | `codex exec` | Read-only & Repo-edit (`--full-auto`) | `model`, `promptHash`, changed files | `OPENAI_API_KEY` / Codex login |
+| **`gemini`** | `gemini -p` | Read-only & Repo-edit | `model`, `promptHash`, changed files | `GEMINI_API_KEY` / Gemini login |
+| **`command`** | `/bin/sh -c "$FACTORY_AGENT_CMD"` | Read-only & Repo-edit | Optional last-line JSON `{ model, toolCalls, costUsd }` + `promptHash` | Any custom script, local Ollama wrapper, or deterministic test harness |
 
-- Override model with `FACTORY_AGENT_MODEL` or `--model <name>`, and customize any step's instructions with `--prompt-file ./prompts/<step>.md` and `--output <file>.md`.
+- Every `work` step takes a plain-English `prompt:` (inline text or a relative file like `./prompts/spec.md`) and automatically infers **read-only** vs. **repo-edit** from `outputs:` (`outputs: [changes]` edits the repo and emits `changes.patch`; any other output like `outputs: [spec]` runs read-only and emits `<output>.md`). Override explicitly with `readOnly: true|false` if needed.
 - Every AI step automatically loads all upstream CAS artifacts mounted in `/factory/in` (`spec.md`, `answers.json`, `plan.md`, `feedback.txt`) into its prompt—so `Spec → Slack Q&A (with --revise loopback) → Plan → Implement → Review` chains with zero glue scripts.
 
 ---

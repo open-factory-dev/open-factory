@@ -302,21 +302,24 @@ async function workflowStepsToStudioSteps(
         outputs: s.outputs.join(", "),
       });
     } else {
+      let promptText = s.prompt ?? "";
+      if (promptText.startsWith("./") || promptText.startsWith("../")) {
+        const p = path.resolve(baseDir, promptText);
+        if (existsSync(p)) promptText = await readFile(p, "utf8");
+      }
       const cmd = s.command ?? [];
-      const modeIdx = cmd.indexOf("--mode");
-      const mode = modeIdx >= 0 ? cmd[modeIdx + 1] : "implement";
       const promptIdx = cmd.indexOf("--prompt-file");
-      let promptText = "";
-      if (promptIdx >= 0 && cmd[promptIdx + 1]) {
+      if (!promptText && promptIdx >= 0 && cmd[promptIdx + 1]) {
         const p = path.resolve(baseDir, cmd[promptIdx + 1]!);
         if (existsSync(p)) promptText = await readFile(p, "utf8");
       }
+      const out0 = s.outputs[0] ?? "changes";
       const kind: StudioStepModel["kind"] =
-        mode === "spec"
+        out0 === "spec"
           ? "spec"
-          : mode === "plan"
+          : out0 === "plan"
             ? "plan"
-            : mode === "review"
+            : out0 === "review"
               ? "review"
               : "implement";
       out.push({ id: s.id, kind, prompt: promptText });
@@ -408,19 +411,19 @@ async function saveStudioModel(
           : {}),
       });
     } else {
-      // AI step: spec | plan | implement | review
-      const command = ["--mode", st.kind];
+      // AI work step (zero --mode: driven cleanly by prompt + outputs!)
+      let stepPrompt: string | undefined;
       if (st.prompt && st.prompt.trim().length > 0) {
         const promptRel = `./prompts/${id}.md`;
         await mkdir(path.join(baseDir, "prompts"), { recursive: true });
         await writeFile(path.join(baseDir, promptRel), st.prompt.trim() + "\n", "utf8");
-        command.push("--prompt-file", promptRel);
+        stepPrompt = promptRel;
         files.push(`prompts/${id}.md`);
       }
 
       const inputs: string[] = ["task", "repo"];
       for (const prev of steps) {
-        if (prev.kind === "work") {
+        if (prev.kind === "work" || prev.kind === "factory") {
           for (const o of prev.outputs) inputs.push(`${prev.id}.${o}`);
         } else if (prev.kind === "approve") {
           inputs.push(`${prev.id}.answers`);
@@ -432,7 +435,7 @@ async function saveStudioModel(
         kind: "work",
         sandbox: "default",
         worker: "open-factory-coding-agent",
-        command,
+        ...(stepPrompt ? { prompt: stepPrompt } : {}),
         inputs: Array.from(new Set(inputs)),
         outputs: [outName],
       });
