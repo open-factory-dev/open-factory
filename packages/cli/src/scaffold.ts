@@ -1241,7 +1241,6 @@ export async function runInitCommand(
         `${detected.agentInstalled ? `${agent} CLI ok` : `${agent} CLI not found`}${usesSlack ? ` · Slack ${slackTested ? "tested" : envToSave.SLACK_WEBHOOK_URL ? "in .env" : "dry-run"}` : ""}`,
       ],
       ["Run", ui.cyan(`npm run factory -- run -f ${relYaml} --prompt "..." --repo <git-repo>`)],
-      ["Studio", ui.cyan(`npm run factory -- studio -f ${relYaml} --open`)],
     ];
     if (primaryTrigger.type !== "manual") {
       details.push([

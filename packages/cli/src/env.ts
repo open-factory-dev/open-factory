@@ -68,7 +68,7 @@ export async function upsertDotEnv(dir: string, entries: Record<string, string>)
   if (Object.keys(merged).length === 0) return;
 
   const lines = [
-    "# Auto-loaded by Open Factory (`factory run`, `factory watch`, `factory studio`).",
+    "# Auto-loaded by Open Factory (`factory run`, `factory watch`, `factory serve`).",
     "# Never commit this file — listed in .gitignore.",
     ...Object.entries(merged).map(([k, v]) => `${k}=${JSON.stringify(v)}`),
     "",
@@ -88,7 +88,7 @@ export async function upsertDotEnv(dir: string, entries: Record<string, string>)
 
 export async function writeDotEnvExample(dir: string, keys: Array<{ key: string; hint: string }>): Promise<void> {
   const lines = [
-    "# Copy to .env (or configure inside `factory studio`) — auto-loaded by Open Factory",
+    "# Copy to .env — auto-loaded by Open Factory",
     ...keys.map((k) => `# ${k.hint}\n${k.key}=`),
     "",
   ];

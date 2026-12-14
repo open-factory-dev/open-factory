@@ -175,17 +175,14 @@ npm run build
 npm test
 ```
 
-### 0. Build Your Own Factory Step by Step (`factory init` or `factory studio`)
-Auto-detects your coding agent (`claude`/`codex`/`gemini`), git repo, and test runner in a clean 5-step guided CLI flow—or launch the local **Visual Web Studio** in your browser to assemble `work` (plain-English `prompt:` + automatic read-only vs. repo-edit inference from `outputs:`), `approve` (Slack/CLI with revise loopback), `verify`, `factory` (composable OCI sub-factories), `Gate`, and `github-pr` / `notify` end nodes:
+### 0. Build Your Own Factory Step by Step (`factory init`)
+Auto-detects your coding agent (`claude`/`codex`/`gemini`), git repo, and test runner in a clean 5-step guided CLI flow to assemble `work` (plain-English `prompt:` + automatic read-only vs. repo-edit inference from `outputs:`), `approve` (CLI / GitHub comments / Slack with revise loopback), `verify`, `factory` (composable OCI sub-factories), `Gate`, and `github-pr` / `notify` end nodes:
 
 ```bash
 # 5-step interactive CLI scaffolder (generates factory.yaml, .env.example, factory.lock)
 npm run factory -- init ./my-factory
 
-# Open Visual Web Studio in your browser (http://127.0.0.1:4321)
-npm run factory -- studio -f ./my-factory/factory.yaml --repo ./my-app --open
-
-# Or run as an always-on laptop Trigger Watcher (GitHub issues / webhooks / cron + macOS caffeinate)
+# Run as an always-on laptop Trigger Watcher (GitHub issues / url-watch / webhooks / cron + macOS caffeinate)
 npm run factory -- watch -f ./my-factory/factory.yaml --repo ./my-app --prevent-sleep --proxy
 ```
 
@@ -409,7 +406,6 @@ Run via `npm run factory -- <command>` (or globally after `npm link -w packages/
 | Command | Description |
 | :--- | :--- |
 | `factory init [dir] [--preset spec-to-pr\|bugfix\|code-review] [--yes]` | Guided 5-step scaffolder generating `factory.yaml`, `factory.lock`, gates, holdouts, and `.env.example` |
-| `factory studio [-f factory.yaml] [--repo <dir\|url>] [--port 4321] [--open]` | Launch the local browser Visual Studio to build pipelines, test Slack webhooks, edit prompts, and run/approve live |
 | `factory add <trigger\|step\|approve\|verifier\|factory\|gate\|hook> [-f factory.yaml]` | Incrementally add supported primitives (`url-watch`, `git-watch`, `file-watch`, `github-comment`, etc.) |
 | `factory watch -f <factory.yaml> [--repo <dir\|url>] [--channel <name>] [--prevent-sleep] [--proxy]` | Always-on Trigger Watcher (`github-issue`, `url-watch`, `git-watch`, `file-watch`, webhooks, cron, bidirectional `HumanChannel.listen()`, macOS `caffeinate`) |
 | `factory serve -f <factory.yaml> [--repo <dir\|url>] [--port 8080] [--api-token <bearer>] [--otlp-endpoint <url>]` | Headless Team Control Plane API server (JSON REST API, real-time SSE event stream, OTLP traces, Bearer auth) |

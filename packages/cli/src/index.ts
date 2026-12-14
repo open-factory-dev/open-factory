@@ -77,7 +77,6 @@ import {
   sanitizeManifestForYaml,
 } from "./scaffold.js";
 import { startTeamServer } from "./serve.js";
-import { startStudioServer } from "./studio.js";
 import { startWatchDaemon } from "./watch.js";
 
 interface ParsedArgs {
@@ -443,7 +442,6 @@ function printUsage(): void {
 
 Usage:
   factory init     [dir] [--preset spec-to-pr|bugfix|code-review] [--trigger manual|github-issue-labeled|url-watch|git-watch|file-watch|webhook|cron] [--yes]
-  factory studio   [-f factory.yaml] [--repo <dir|url>] [--port 4321]   Open local Visual Web Studio in browser
   factory add      <trigger|step|approve|verifier|factory|gate|hook> [name] [-f factory.yaml] [--yes]
   factory watch    -f <factory.yaml> [--repo <dir|url>] [--channel <name>] [--port 8787] [--prevent-sleep] [--proxy] [--state-dir .factory]
   factory serve    -f <factory.yaml> [--repo <dir|url>] [--host 127.0.0.1] [--port 8080] [--api-token <bearer>] [--otlp-endpoint <url>] [--state-dir .factory]
@@ -556,52 +554,6 @@ export async function runCli(argv: string[]): Promise<number> {
     typeof flags.token === "string"
       ? flags.token
       : process.env.FACTORY_OCI_TOKEN ?? process.env.GITHUB_TOKEN;
-
-  if (command === "studio") {
-    const file = typeof flags.file === "string" ? flags.file : "factory.yaml";
-    const factoryPath = path.resolve(process.cwd(), file);
-    const repoPath = resolveRepoArg(flags.repo);
-    const port = typeof flags.port === "string" ? Number.parseInt(flags.port, 10) : 4321;
-
-    const studio = await startStudioServer({
-      factoryPath,
-      stateDir,
-      defaultRepoPath: repoPath,
-      port,
-      createEngine: (baseDir) =>
-        new WorkflowEngine({
-          stateDir,
-          workspaceRoot: baseDir,
-          cas: createArtifactRouter(stateDir, flags),
-          gateBroker: new GateBroker([
-            new BuiltinGateEvaluator(),
-            new OpaWasmGateEvaluator(baseDir),
-          ]),
-          plugins: createDefaultPlugins(stateDir, baseDir),
-          subFactoryResolver: createSubFactoryResolver(stateDir, authToken, flags),
-        }),
-    });
-
-    console.log(`\n🏭 Open Factory Visual Studio running at ${studio.url}`);
-    console.log(`   Editing: ${factoryPath}`);
-    console.log(`   Press Ctrl+C to stop.\n`);
-
-    if (flags.open && process.platform === "darwin") {
-      execFile("open", [studio.url], () => undefined);
-    }
-
-    await new Promise<void>((resolve) => {
-      const onSig = () => {
-        process.off("SIGINT", onSig);
-        process.off("SIGTERM", onSig);
-        resolve();
-      };
-      process.on("SIGINT", onSig);
-      process.on("SIGTERM", onSig);
-    });
-    await studio.stop();
-    return 0;
-  }
 
   if (command === "serve") {
     const file = typeof flags.file === "string" ? flags.file : "factory.yaml";
