@@ -54,7 +54,14 @@ import { FirecrackerSandboxDriver } from "@open-factory/sandbox-firecracker";
 import { TestcontainersVerifierDriver } from "@open-factory/verifier-testcontainers";
 import { SlackApprovalWorkerDriver } from "@open-factory/worker-slack-approval";
 import { loadDotEnv } from "./env.js";
-import { glyph, ui } from "./prompts.js";
+import {
+  PromptCancelledError,
+  askText,
+  askVertical,
+  glyph,
+  railIntro,
+  ui,
+} from "./prompts.js";
 import { runAddCommand, runDoctorCommand, runInitCommand } from "./scaffold.js";
 import { startStudioServer } from "./studio.js";
 import { startWatchDaemon } from "./watch.js";
@@ -343,16 +350,17 @@ async function printAwaitingHumanGuide(params: {
 
   console.log(`${glyph.rail}`);
   console.log(`${glyph.rail}  ${ui.bold("What to do next:")}`);
-  console.log(`${glyph.rail}    ${ui.green("Approve")}   ${ui.cyan(`${baseResume} --approve`)}`);
+  console.log(`${glyph.rail}    ${ui.cyan("Interactive")} ${ui.cyan(`${cliPrefix} resume${stateArg}`)}`);
+  console.log(`${glyph.rail}    ${ui.green("Approve")}     ${ui.cyan(`${baseResume} --approve`)}`);
   console.log(
-    `${glyph.rail}    ${ui.green("Answer")}    ${ui.cyan(`${baseResume} --approve --answer "<your answers>"`)}`,
+    `${glyph.rail}    ${ui.green("Answer")}      ${ui.cyan(`${baseResume} --approve --answer "<your answers>"`)}`,
   );
   if (loopTo) {
     console.log(
-      `${glyph.rail}    ${ui.yellow("Revise")}    ${ui.cyan(`${baseResume} --revise "<feedback>"`)}  ${ui.dim(`(loops back to "${loopTo}")`)}`,
+      `${glyph.rail}    ${ui.yellow("Revise")}      ${ui.cyan(`${baseResume} --revise "<feedback>"`)}  ${ui.dim(`(loops back to "${loopTo}")`)}`,
     );
   }
-  console.log(`${glyph.rail}    ${ui.red("Reject")}    ${ui.cyan(`${baseResume} --reject`)}`);
+  console.log(`${glyph.rail}    ${ui.red("Reject")}      ${ui.cyan(`${baseResume} --reject`)}`);
   console.log(`${glyph.railEnd}`);
 }
 
@@ -373,18 +381,18 @@ function printEvent(ev: EngineEvent): void {
 }
 
 function printUsage(): void {
-  console.log(`open-factory (v0.5) — OSS Software Factory Framework CLI
+  console.log(`open-factory (v0.6) — OSS Software Factory Framework CLI
 
 Usage:
-  factory init     [dir] [--preset spec-to-pr|bugfix|code-review] [--trigger manual|github-issue-labeled|webhook|cron] [--yes]
-  factory studio   [-f factory.yaml] [--repo <dir>] [--port 4321]   Open local Visual Web Studio in browser
-  factory add      <trigger|step|approve|verifier|gate|hook> [name] [-f factory.yaml] [--yes]
-  factory watch    -f <factory.yaml> [--repo <dir>] [--port 8787] [--prevent-sleep] [--proxy] [--state-dir .factory]
+  factory init     [dir] [--preset spec-to-pr|bugfix|code-review] [--trigger manual|github-issue-labeled|url-watch|git-watch|file-watch|webhook|cron] [--yes]
+  factory studio   [-f factory.yaml] [--repo <dir|url>] [--port 4321]   Open local Visual Web Studio in browser
+  factory add      <trigger|step|approve|verifier|factory|gate|hook> [name] [-f factory.yaml] [--yes]
+  factory watch    -f <factory.yaml> [--repo <dir|url>] [--channel <name>] [--port 8787] [--prevent-sleep] [--proxy] [--state-dir .factory]
   factory doctor   Check local runtimes, coding agent CLIs, Docker, gh, Slack, and S3 env
   factory validate -f <factory.yaml> [--gates <dir>]
   factory lock     -f <factory.yaml> [-o <factory.lock>]
-  factory run      [oci://...] [-f <factory.yaml>] (-t <task.json> | --prompt "<text>" | --issue <num>) [--repo <dir>] [--proxy] [--verify-cosign] [--s3-bucket <name>] [--gates <dir>] [--lock <factory.lock>] [--frozen-lockfile] [--state-dir .factory]
-  factory resume   <runId> --token <resumeToken> [--approve | --revise "<feedback>" | --reject] [--answer "<text>" | --response <file>] [--proxy] [--state-dir .factory]
+  factory run      [oci://...] [-f <factory.yaml>] (-t <task.json> | --prompt "<text>" | --issue <num>) [--repo <dir|url>] [--channel <name>] [--proxy] [--verify-cosign] [--s3-bucket <name>] [--gates <dir>] [--lock <factory.lock>] [--frozen-lockfile] [--state-dir .factory]
+  factory resume   [runId] [--token <resumeToken>] [--approve | --revise "<feedback>" | --reject] [--answer "<text>" | --response <file>] [--channel <name>] [--proxy] [--state-dir .factory]
   factory replay   <runId> --from <stepId> [--workspace <dir>] [--proxy] [--state-dir .factory]
   factory inspect  <runId> [--export-sigstore <dir>] [--state-dir .factory]
   factory runs     [--state-dir .factory]
@@ -578,6 +586,8 @@ export async function runCli(argv: string[]): Promise<number> {
       ir,
       engine,
       repoPath,
+      stateDir,
+      channelOverride: typeof flags.channel === "string" ? flags.channel : undefined,
       enableProxy: Boolean(flags.proxy),
       port,
       preventSleep: Boolean(flags["prevent-sleep"]),
@@ -809,10 +819,12 @@ export async function runCli(argv: string[]): Promise<number> {
 
     try {
       const enableProxy = Boolean(flags.proxy);
+      const channelOverride = typeof flags.channel === "string" ? flags.channel : undefined;
       const summary = await engine.run(ir, task, {
         onEvent: printEvent,
         repoPath,
         enableProxy,
+        channelOverride,
       });
       const meteredByProxy = enableProxy || Boolean(ir.factory.config.workflow.budget?.enforceProxyMetering);
       console.log(`\nRun ${summary.run.id}: ${summary.run.status}`);
@@ -843,30 +855,11 @@ export async function runCli(argv: string[]): Promise<number> {
   }
 
   if (command === "resume") {
-    const runId = positionals[0];
-    const token = typeof flags.token === "string" ? flags.token : undefined;
-    if (!runId || !token) {
-      console.error("Usage: factory resume <runId> --token <resumeToken> [--approve | --reject]");
-      return 1;
-    }
-    const approved = flags.reject ? false : true;
     const workspaceRoot =
       typeof flags.workspace === "string"
         ? path.resolve(process.cwd(), flags.workspace)
         : process.cwd();
     await loadDotEnv(workspaceRoot);
-
-    let responsePayload: Record<string, unknown> | string | undefined;
-    if (typeof flags.response === "string") {
-      const raw = await readFile(path.resolve(process.cwd(), flags.response), "utf8");
-      try {
-        responsePayload = JSON.parse(raw) as Record<string, unknown>;
-      } catch {
-        responsePayload = raw;
-      }
-    } else if (typeof flags.answer === "string") {
-      responsePayload = flags.answer;
-    }
 
     const plugins = createDefaultPlugins(stateDir, workspaceRoot);
     const gateBroker = new GateBroker([
@@ -884,8 +877,127 @@ export async function runCli(argv: string[]): Promise<number> {
 
     let extRegistry: LoadedExternalPlugins | undefined;
     try {
-      const existingRun = engine.store.getRun(runId);
-      if (existingRun?.ir.factory.config.plugins?.length) {
+      let runId = positionals[0];
+      let token = typeof flags.token === "string" ? flags.token : undefined;
+      let approved = flags.reject ? false : true;
+      let wantsRevise = Boolean(flags.revise);
+      let reviseFeedback =
+        typeof flags.revise === "string"
+          ? flags.revise
+          : flags.revise === true
+            ? (typeof flags.answer === "string" ? flags.answer : "Human requested revisions")
+            : undefined;
+
+      let responsePayload: Record<string, unknown> | string | undefined;
+      if (typeof flags.response === "string") {
+        const raw = await readFile(path.resolve(process.cwd(), flags.response), "utf8");
+        try {
+          responsePayload = JSON.parse(raw) as Record<string, unknown>;
+        } catch {
+          responsePayload = raw;
+        }
+      } else if (typeof flags.answer === "string") {
+        responsePayload = flags.answer;
+      }
+
+      const hasExplicitDecision = Boolean(
+        flags.approve || flags.reject || flags.revise || flags.answer || flags.response,
+      );
+
+      // Interactive / auto-discover flow when runId, token, or decision is omitted
+      let existingRun = runId ? engine.store.getRun(runId) : undefined;
+      if (!runId) {
+        const pausedRuns = engine.store
+          .listRuns(50)
+          .filter((r) => r.status === "AWAITING_HUMAN" && r.resumeToken);
+        if (pausedRuns.length === 0) {
+          console.log("No paused runs awaiting human approval.");
+          return 0;
+        }
+        if (pausedRuns.length === 1 || !process.stdin.isTTY) {
+          existingRun = pausedRuns[0]!;
+          runId = existingRun.id;
+        } else {
+          railIntro("open-factory", `resume paused run (${pausedRuns.length} waiting)`);
+          runId = await askVertical(
+            "Select a paused run to review",
+            pausedRuns.map((r) => ({
+              value: r.id,
+              label: r.id,
+              hint: `${r.factoryName} · step "${r.currentStepId ?? "approve"}" · ${r.task.title}`,
+            })),
+          );
+          existingRun = pausedRuns.find((r) => r.id === runId);
+        }
+      }
+
+      if (!existingRun) {
+        console.error(`Run "${runId}" not found.`);
+        return 1;
+      }
+
+      if (!token && existingRun.resumeToken) {
+        token = existingRun.resumeToken;
+      }
+      if (!token) {
+        console.error(`Run "${runId}" is not awaiting human approval (status=${existingRun.status}).`);
+        return 1;
+      }
+
+      if (!hasExplicitDecision && process.stdin.isTTY) {
+        // Reconstruct outputs to show preview before asking for decision
+        const priorArtifacts: Record<string, ArtifactRef> = {};
+        for (const s of engine.store.getStepExecutions(existingRun.id)) {
+          for (const [k, ref] of Object.entries(s.outputs)) {
+            priorArtifacts[`${s.stepId}.${k}`] = ref;
+            priorArtifacts[k] = ref;
+          }
+        }
+        await printAwaitingHumanGuide({
+          run: existingRun,
+          artifacts: priorArtifacts,
+          cas: engine.cas,
+          stateDir,
+        });
+
+        const pausedStep = existingRun.ir.factory.config.workflow.steps.find(
+          (s) => s.id === existingRun!.currentStepId,
+        );
+        const loopTo = pausedStep && pausedStep.kind === "approve" ? pausedStep.onReject?.loopTo : undefined;
+
+        const decision = await askVertical<"approve" | "answer" | "revise" | "reject">(
+          `Decision for "${existingRun.currentStepId ?? "approve"}"`,
+          [
+            { value: "approve", label: "approve", hint: "continue to the next step" },
+            { value: "answer", label: "approve + answer", hint: "attach clarifying answers as answers.txt" },
+            ...(loopTo
+              ? [
+                  {
+                    value: "revise" as const,
+                    label: "revise",
+                    hint: `loop back to "${loopTo}" with revision feedback`,
+                  },
+                ]
+              : []),
+            { value: "reject", label: "reject", hint: "stop the run" },
+          ],
+        );
+
+        if (decision === "approve") {
+          approved = true;
+        } else if (decision === "answer") {
+          approved = true;
+          responsePayload = await askText("Clarifying answers", "");
+        } else if (decision === "revise") {
+          approved = false;
+          wantsRevise = true;
+          reviseFeedback = await askText(`Revision feedback for "${loopTo}"`, "");
+        } else {
+          approved = false;
+        }
+      }
+
+      if (existingRun.ir.factory.config.plugins?.length) {
         extRegistry = await attachExternalPlugins(
           plugins,
           gateBroker,
@@ -893,17 +1005,14 @@ export async function runCli(argv: string[]): Promise<number> {
           workspaceRoot,
         );
       }
-      const reviseFeedback =
-        typeof flags.revise === "string"
-          ? flags.revise
-          : flags.revise === true
-            ? (typeof flags.answer === "string" ? flags.answer : "Human requested revisions")
-            : undefined;
+
+      const channelOverride = typeof flags.channel === "string" ? flags.channel : undefined;
       const summary = await engine.resume(runId, token, approved, {
         onEvent: printEvent,
         enableProxy: Boolean(flags.proxy),
+        channelOverride,
         responsePayload,
-        revise: Boolean(flags.revise),
+        revise: wantsRevise,
         feedback: reviseFeedback,
       });
       console.log(`\nResumed Run ${summary.run.id}: ${summary.run.status}`);
@@ -920,6 +1029,12 @@ export async function runCli(argv: string[]): Promise<number> {
         console.log(`  Published (${pub.publisherName}): ${pub.url ?? pub.publishId}`);
       }
       return summary.run.status === "SUCCEEDED" || summary.run.status === "AWAITING_HUMAN" ? 0 : 1;
+    } catch (err) {
+      if (err instanceof PromptCancelledError) {
+        console.log(`${glyph.railEnd}  ${ui.dim("cancelled")}\n`);
+        return 130;
+      }
+      throw err;
     } finally {
       await extRegistry?.closeAll().catch(() => undefined);
       engine.store.close();

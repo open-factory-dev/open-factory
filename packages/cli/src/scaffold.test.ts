@@ -15,7 +15,15 @@ import { loadFactoryFile } from "@open-factory/pack";
 import { loadDotEnv, upsertDotEnv } from "./env.js";
 import { runCli } from "./index.js";
 import { startStudioServer, type StudioStateModel } from "./studio.js";
-import { normalizeWebhookTask, parseTriggerIntervalMs, startWatchDaemon } from "./watch.js";
+import {
+  checkGitRefForChange,
+  checkPathForChange,
+  checkUrlForChange,
+  normalizeWebhookTask,
+  parseTriggerIntervalMs,
+  startWatchDaemon,
+  type WatchStateStore,
+} from "./watch.js";
 
 describe("3-Question Scaffolder (spec-to-pr, auto-detect, .env)", () => {
   it("factory init --preset spec-to-pr generates spec -> clarify -> plan -> implement -> verify + .env.example", async () => {
@@ -482,6 +490,161 @@ describe("factory watch Trigger Daemon", () => {
     } finally {
       await daemon.stop();
       engine.store.close();
+      await rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("url-watch, file-watch, and git-watch detect changes at zero LLM cost and trigger tasks", async () => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), "of-watch-obs-"));
+    const state: WatchStateStore = { urls: {}, git: {}, files: {} };
+
+    try {
+      // 1. url-watch: baseline -> unchanged (304) -> changed
+      let call = 0;
+      const mockFetch = (async () => {
+        call += 1;
+        if (call === 1) {
+          return new Response("# Spec v1\nInitial content", {
+            status: 200,
+            headers: { etag: '"v1"' },
+          });
+        }
+        if (call === 2) {
+          return new Response(null, { status: 304 });
+        }
+        return new Response("# Spec v2\nAdded OAuth requirement", {
+          status: 200,
+          headers: { etag: '"v2"' },
+        });
+      }) as typeof fetch;
+
+      const r1 = await checkUrlForChange({
+        url: "https://docs.example.com/spec",
+        state,
+        fetchImpl: mockFetch,
+      });
+      assert.equal(r1.changed, false);
+
+      const r2 = await checkUrlForChange({
+        url: "https://docs.example.com/spec",
+        state,
+        fetchImpl: mockFetch,
+      });
+      assert.equal(r2.changed, false);
+
+      const r3 = await checkUrlForChange({
+        url: "https://docs.example.com/spec",
+        state,
+        fetchImpl: mockFetch,
+      });
+      assert.equal(r3.changed, true);
+      assert.equal(r3.task?.type, "url-changed");
+      assert.ok(String(r3.task?.payload.diff).includes("Added OAuth requirement"));
+
+      // 2. file-watch: baseline -> unchanged -> edited
+      const specFile = path.join(tmpDir, "spec.md");
+      await writeFile(specFile, "# Local Spec v1\n", "utf8");
+      const f1 = await checkPathForChange({ targetPath: specFile, state });
+      assert.equal(f1.changed, false);
+      const f2 = await checkPathForChange({ targetPath: specFile, state });
+      assert.equal(f2.changed, false);
+      await writeFile(specFile, "# Local Spec v2\n- Add rate limit\n", "utf8");
+      const f3 = await checkPathForChange({ targetPath: specFile, state });
+      assert.equal(f3.changed, true);
+      assert.equal(f3.task?.type, "file-changed");
+      assert.ok(String(f3.task?.payload.diff).includes("Add rate limit"));
+
+      // 3. git-watch: baseline against local repo HEAD -> unchanged -> simulated previous SHA change
+      const g1 = await checkGitRefForChange({
+        repo: `file://${path.resolve(process.cwd())}`,
+        branch: "HEAD",
+        state,
+      });
+      assert.equal(g1.changed, false);
+      const gKey = Object.keys(state.git)[0]!;
+      state.git[gKey] = "0".repeat(40);
+      const g2 = await checkGitRefForChange({
+        repo: `file://${path.resolve(process.cwd())}`,
+        branch: "HEAD",
+        state,
+      });
+      assert.equal(g2.changed, true);
+      assert.equal(g2.task?.type, "git-updated");
+    } finally {
+      await rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("factory add trigger url-watch writes valid manifest and factory resume auto-discovers paused run without --token", async () => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), "of-resume-auto-"));
+    const targetDir = path.join(tmpDir, "auto-resume-factory");
+    const stateDir = path.join(tmpDir, ".factory");
+    const factoryYaml = path.join(targetDir, "factory.yaml");
+
+    const prevCmd = process.env.FACTORY_AGENT_CMD;
+    process.env.FACTORY_AGENT_CMD = 'echo "# Spec\nAuto-resume test"';
+
+    try {
+      assert.equal(
+        await runCli([
+          "init",
+          targetDir,
+          "--preset",
+          "spec-to-pr",
+          "--agent",
+          "command",
+          "--no-proxy",
+          "--yes",
+        ]),
+        0,
+      );
+      assert.equal(
+        await runCli([
+          "add",
+          "trigger",
+          "url-watch",
+          "-f",
+          factoryYaml,
+          "--url",
+          "https://docs.example.com/spec",
+          "--interval",
+          "5m",
+          "--yes",
+        ]),
+        0,
+      );
+      const parsed = await loadFactoryFile(factoryYaml);
+      assert.ok(parsed.config.triggers.some((t) => t.type === "url-watch"));
+
+      // Run pauses at `clarify` approve step
+      const runCode = await runCli([
+        "run",
+        "-f",
+        factoryYaml,
+        "--prompt",
+        "Test auto resume",
+        "--repo",
+        `file://${path.resolve(process.cwd())}`,
+        "--state-dir",
+        stateDir,
+      ]);
+      assert.equal(runCode, 0);
+
+      // Resume with NO runId and NO --token — CLI should auto-discover the paused run!
+      const resumeCode = await runCli([
+        "resume",
+        "--approve",
+        "--answer",
+        "Looks good",
+        "--workspace",
+        targetDir,
+        "--state-dir",
+        stateDir,
+      ]);
+      assert.equal(resumeCode, 0);
+    } finally {
+      if (prevCmd === undefined) delete process.env.FACTORY_AGENT_CMD;
+      else process.env.FACTORY_AGENT_CMD = prevCmd;
       await rm(tmpDir, { recursive: true, force: true });
     }
   });

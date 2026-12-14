@@ -50,7 +50,14 @@ export type SandboxDriverChoice = "local" | "docker" | "firecracker";
 export type CodingAgentChoice = "claude" | "codex" | "gemini";
 export type TestRunnerChoice = "node" | "pytest" | "go" | "cargo";
 export type PresetChoice = "spec-to-pr" | "bugfix" | "code-review" | "plan-to-pr" | "minimal";
-export type TriggerKindChoice = "manual" | "github-issue-labeled" | "webhook" | "cron";
+export type TriggerKindChoice =
+  | "manual"
+  | "github-issue-labeled"
+  | "url-watch"
+  | "git-watch"
+  | "file-watch"
+  | "webhook"
+  | "cron";
 
 function slugify(raw: string): string {
   return (
@@ -76,6 +83,18 @@ function formatTriggerLabel(triggers: TriggerConfig[]): string {
       if (t.type === "github-issue-labeled") {
         const lbl = typeof t.match?.label === "string" ? t.match.label : "ai-ready";
         return `github-issue:${lbl}`;
+      }
+      if (t.type === "url-watch") {
+        const u = typeof t.match?.url === "string" ? t.match.url : "url";
+        return `url-watch:${u.replace(/^https?:\/\//, "").slice(0, 28)}`;
+      }
+      if (t.type === "git-watch") {
+        const b = typeof t.match?.branch === "string" ? t.match.branch : "main";
+        return `git-watch:${b}`;
+      }
+      if (t.type === "file-watch") {
+        const p = typeof t.match?.path === "string" ? t.match.path : "./specs";
+        return `file-watch:${p}`;
       }
       if (t.type === "webhook") {
         const route = typeof t.match?.path === "string" ? t.match.path : "/trigger";
@@ -525,6 +544,21 @@ async function promptForTrigger(
             hint: "watch GitHub issues with a label via `factory watch`",
           },
           {
+            value: "url-watch",
+            label: "url-watch",
+            hint: "poll any link, doc, RSS, or JSON API for changes (0 LLM cost)",
+          },
+          {
+            value: "git-watch",
+            label: "git-watch",
+            hint: "trigger when a new commit lands on a watched git branch",
+          },
+          {
+            value: "file-watch",
+            label: "file-watch",
+            hint: "watch a local spec file or folder for edits",
+          },
+          {
             value: "webhook",
             label: "webhook",
             hint: "receive HTTP POST events (Confluence, Jira, Slack)",
@@ -535,6 +569,86 @@ async function promptForTrigger(
             hint: "run automatically on a recurring interval",
           },
         ]));
+
+  if (kind === "url-watch") {
+    const url =
+      typeof flags.url === "string"
+        ? flags.url
+        : nonInteractive
+          ? "https://example.com/spec"
+          : await askText("URL to watch for changes", "https://example.com/spec");
+    const interval =
+      typeof flags.interval === "string"
+        ? flags.interval
+        : nonInteractive
+          ? "5m"
+          : await askText("Poll interval (e.g. 30s, 5m, 1h)", "5m");
+    const authEnv =
+      typeof flags["auth-env"] === "string"
+        ? flags["auth-env"]
+        : nonInteractive
+          ? ""
+          : await askText("Optional Bearer token env var name (leave blank for public URL)", "");
+    return {
+      type: "url-watch",
+      match: {
+        url,
+        interval,
+        ...(authEnv ? { authEnv } : {}),
+      },
+    };
+  }
+
+  if (kind === "git-watch") {
+    const repo =
+      typeof flags.repo === "string"
+        ? flags.repo
+        : nonInteractive
+          ? (detectedGithubRepo ? `https://github.com/${detectedGithubRepo}` : "")
+          : await askText(
+              "Git repo URL or path",
+              detectedGithubRepo ? `https://github.com/${detectedGithubRepo}` : ".",
+            );
+    const branch =
+      typeof flags.branch === "string"
+        ? flags.branch
+        : nonInteractive
+          ? "main"
+          : await askText("Branch to watch", "main");
+    const interval =
+      typeof flags.interval === "string"
+        ? flags.interval
+        : nonInteractive
+          ? "2m"
+          : await askText("Poll interval (e.g. 30s, 2m, 10m)", "2m");
+    return {
+      type: "git-watch",
+      match: {
+        ...(repo ? { repo } : {}),
+        branch,
+        interval,
+      },
+    };
+  }
+
+  if (kind === "file-watch") {
+    const watchPath =
+      typeof flags.path === "string"
+        ? flags.path
+        : nonInteractive
+          ? "./specs"
+          : await askText("Local file or folder to watch", "./specs");
+    const interval =
+      typeof flags.interval === "string"
+        ? flags.interval
+        : nonInteractive
+          ? "5s"
+          : await askText("Poll interval (e.g. 5s, 30s)", "5s");
+    return {
+      type: "file-watch",
+      match: { path: watchPath, interval },
+    };
+  }
 
   if (kind === "github-issue-labeled") {
     const label =
@@ -1195,7 +1309,15 @@ export async function runAddCommand(
     const nameArg = positionals[1];
 
     if (sub === "trigger") {
-      const validTriggers: TriggerKindChoice[] = ["manual", "github-issue-labeled", "webhook", "cron"];
+      const validTriggers: TriggerKindChoice[] = [
+        "manual",
+        "github-issue-labeled",
+        "url-watch",
+        "git-watch",
+        "file-watch",
+        "webhook",
+        "cron",
+      ];
       const triggerFlag =
         nameArg && validTriggers.includes(nameArg as TriggerKindChoice)
           ? (nameArg as TriggerKindChoice)

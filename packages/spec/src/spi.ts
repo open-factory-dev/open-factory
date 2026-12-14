@@ -232,3 +232,39 @@ export interface CatalogSink {
   readonly handshake: PluginHandshake;
   upsertAsset(record: AssetRecord): Promise<void>;
 }
+
+// 7. HumanChannel SPI (v0.6 — channel-agnostic bidirectional approval bridge)
+export type HumanDecision = "approve" | "revise" | "reject";
+
+export interface HumanArtifactPreview {
+  name: string;
+  digest: string;
+  localPath?: string;
+  preview?: string;
+}
+
+export interface HumanApprovalPrompt {
+  runId: string;
+  stepId: string;
+  resumeToken: string;
+  prompt?: string;
+  canRevise: boolean;
+  loopTo?: string;
+  artifacts: HumanArtifactPreview[];
+}
+
+export interface HumanApprovalResponse {
+  runId: string;
+  resumeToken: string;
+  decision: HumanDecision;
+  text?: string;
+  actor?: string;
+}
+
+export interface HumanChannel {
+  readonly handshake: PluginHandshake;
+  present(req: HumanApprovalPrompt, signal?: AbortSignal): Promise<{ externalId?: string } | void>;
+  listen?(
+    onResponse: (resp: HumanApprovalResponse) => Promise<void> | void,
+  ): Promise<() => Promise<void> | void>;
+}

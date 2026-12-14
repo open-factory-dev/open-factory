@@ -13,6 +13,37 @@ import {
 
 const execFileAsync = promisify(execFile);
 
+function isRemoteGitRef(ref: string): boolean {
+  return (
+    /^(https?|ssh|git|file):\/\//i.test(ref) ||
+    /^[A-Za-z0-9._-]+@[A-Za-z0-9._-]+:.+/.test(ref)
+  );
+}
+
+/**
+ * Extracts a GitHub `owner/repo` slug from an HTTPS/SSH Git URL or plain `owner/repo` string.
+ */
+export function extractGithubRepoSlug(ref?: string): string | undefined {
+  if (!ref) return undefined;
+  const trimmed = ref.trim();
+  const urlMatch = /github\.com[:/]([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+?)(?:\.git)?\/?$/i.exec(trimmed);
+  if (urlMatch?.[1]) return urlMatch[1];
+  if (/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(trimmed)) return trimmed;
+  return undefined;
+}
+
+async function detectLocalOriginSlug(localDir: string): Promise<string | undefined> {
+  try {
+    const { stdout } = await execFileAsync("git", ["remote", "get-url", "origin"], {
+      cwd: localDir,
+      timeout: 5000,
+    });
+    return extractGithubRepoSlug(stdout.trim());
+  } catch {
+    return undefined;
+  }
+}
+
 export function renderSignedAuditMarkdown(req: PublishRequest, patchDiff?: string): string {
   const evalSummary = req.ledger.summaries.eval;
   const sbomSummary = req.ledger.summaries.sbom;
@@ -117,20 +148,28 @@ export async function applyPatchAndPushInTempClone(params: {
   branchName: string;
   commitMessage: string;
 }): Promise<{ originUrl: string; branchName: string }> {
-  const { stdout: originOut } = await execFileAsync("git", ["remote", "get-url", "origin"], {
-    cwd: params.localRepoPath,
-  });
-  const originUrl = originOut.trim();
-  if (!originUrl) {
-    throw new Error(`Repository "${params.localRepoPath}" has no "origin" remote configured`);
+  const remoteRef = isRemoteGitRef(params.localRepoPath);
+  let originUrl = params.localRepoPath;
+  if (!remoteRef) {
+    const { stdout: originOut } = await execFileAsync("git", ["remote", "get-url", "origin"], {
+      cwd: params.localRepoPath,
+    });
+    originUrl = originOut.trim();
+    if (!originUrl) {
+      throw new Error(`Repository "${params.localRepoPath}" has no "origin" remote configured`);
+    }
   }
 
   const tmpDir = await mkdtemp(path.join(os.tmpdir(), "open-factory-pr-push-"));
   const cloneDir = path.join(tmpDir, "repo");
   try {
-    // Clone locally into an isolated temp directory so the user's working tree is never touched
-    await execFileAsync("git", ["clone", "--no-hardlinks", params.localRepoPath, cloneDir]);
-    await execFileAsync("git", ["remote", "set-url", "origin", originUrl], { cwd: cloneDir });
+    // Clone into an isolated temp directory so the user's working tree is never touched
+    if (remoteRef) {
+      await execFileAsync("git", ["clone", "--single-branch", originUrl, cloneDir]);
+    } else {
+      await execFileAsync("git", ["clone", "--no-hardlinks", params.localRepoPath, cloneDir]);
+      await execFileAsync("git", ["remote", "set-url", "origin", originUrl], { cwd: cloneDir });
+    }
     await execFileAsync("git", ["checkout", "-B", params.branchName], { cwd: cloneDir });
     await execFileAsync("git", ["apply", "--whitespace=nowarn", params.patchPath], {
       cwd: cloneDir,
@@ -174,13 +213,26 @@ export class GithubPrPublisherDriver implements PublisherDriver {
     const { patchPath, patchText } = await resolvePatchContent(req);
     const body = renderSignedAuditMarkdown(req, patchText);
 
-    const repo = typeof req.options?.repo === "string" ? req.options.repo : undefined;
+    const localRepoPath =
+      typeof req.options?.localRepoPath === "string" ? req.options.localRepoPath : undefined;
+    const explicitRepo =
+      typeof req.options?.repo === "string" && req.options.repo.trim().length > 0
+        ? extractGithubRepoSlug(req.options.repo) ?? req.options.repo.trim()
+        : undefined;
+    const inferredRepo =
+      explicitRepo ??
+      extractGithubRepoSlug(localRepoPath) ??
+      (localRepoPath && !isRemoteGitRef(localRepoPath)
+        ? await detectLocalOriginSlug(localRepoPath)
+        : undefined) ??
+      (typeof req.task.payload.repo === "string"
+        ? extractGithubRepoSlug(req.task.payload.repo)
+        : undefined);
+    const repo = inferredRepo;
     const base = typeof req.options?.base === "string" ? req.options.base : "main";
     const head = typeof req.options?.head === "string" ? req.options.head : `factory/${req.runId}`;
     const transport =
       typeof req.options?.transport === "string" ? req.options.transport : "auto";
-    const localRepoPath =
-      typeof req.options?.localRepoPath === "string" ? req.options.localRepoPath : undefined;
     const explicitDryRun = req.options?.dryRun === true;
 
     const useGh =
@@ -213,7 +265,7 @@ export class GithubPrPublisherDriver implements PublisherDriver {
           await writeFile(bodyFile, body, "utf8");
           const args = buildGhPrCreateArgs({ repo, base, head, title, bodyFile });
           const { stdout } = await execFileAsync("gh", args, {
-            cwd: localRepoPath ?? process.cwd(),
+            cwd: localRepoPath && !isRemoteGitRef(localRepoPath) ? localRepoPath : process.cwd(),
           });
           const prUrl = stdout.trim().split(/\r?\n/).pop() ?? "";
           const prNumMatch = /\/pull\/(\d+)/.exec(prUrl);

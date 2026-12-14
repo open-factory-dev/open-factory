@@ -1,5 +1,7 @@
 import { execFile, spawn, type ChildProcess } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
+import { mkdir, readdir, readFile, stat, writeFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type Server } from "node:http";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -11,7 +13,7 @@ import {
   type TriggerConfig,
 } from "@open-factory/spec";
 import type { RunSummary, WorkflowEngine } from "@open-factory/core";
-import { ui } from "./prompts.js";
+import { glyph, ui } from "./prompts.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -68,6 +70,222 @@ export function normalizeWebhookTask(raw: Record<string, unknown>, factoryName: 
   });
 }
 
+function sha256Text(text: string): string {
+  return `sha256:${createHash("sha256").update(text).digest("hex")}`;
+}
+
+export function computeCompactDiff(prevText: string | undefined, nextText: string, maxLines = 40): string {
+  if (!prevText) {
+    const lines = nextText.trim().split(/\r?\n/).slice(0, maxLines);
+    return lines.map((l) => `+ ${l}`).join("\n");
+  }
+  const prevSet = new Set(prevText.split(/\r?\n/));
+  const nextLines = nextText.split(/\r?\n/);
+  const nextSet = new Set(nextLines);
+  const removed = prevText
+    .split(/\r?\n/)
+    .filter((l) => l.trim() && !nextSet.has(l))
+    .slice(0, Math.floor(maxLines / 2))
+    .map((l) => `- ${l}`);
+  const added = nextLines
+    .filter((l) => l.trim() && !prevSet.has(l))
+    .slice(0, Math.ceil(maxLines / 2))
+    .map((l) => `+ ${l}`);
+  return [...removed, ...added].join("\n") || "(content hash changed)";
+}
+
+export interface WatchStateStore {
+  urls: Record<string, { hash: string; etag?: string; lastModified?: string; content?: string }>;
+  git: Record<string, string>;
+  files: Record<string, { hash: string; content?: string }>;
+}
+
+async function loadWatchState(statePath?: string): Promise<WatchStateStore> {
+  if (!statePath || !existsSync(statePath)) {
+    return { urls: {}, git: {}, files: {} };
+  }
+  try {
+    const parsed = JSON.parse(await readFile(statePath, "utf8")) as Partial<WatchStateStore>;
+    return {
+      urls: parsed.urls ?? {},
+      git: parsed.git ?? {},
+      files: parsed.files ?? {},
+    };
+  } catch {
+    return { urls: {}, git: {}, files: {} };
+  }
+}
+
+async function saveWatchState(statePath: string | undefined, state: WatchStateStore): Promise<void> {
+  if (!statePath) return;
+  await mkdir(path.dirname(statePath), { recursive: true });
+  await writeFile(statePath, JSON.stringify(state, null, 2), "utf8");
+}
+
+export async function checkUrlForChange(params: {
+  url: string;
+  authEnv?: string;
+  triggerOnFirst?: boolean;
+  state: WatchStateStore;
+  fetchImpl?: typeof fetch;
+}): Promise<{ changed: boolean; task?: Task }> {
+  const fetchFn = params.fetchImpl ?? globalThis.fetch;
+  const prev = params.state.urls[params.url];
+  const headers: Record<string, string> = {};
+  if (prev?.etag) headers["if-none-match"] = prev.etag;
+  if (prev?.lastModified) headers["if-modified-since"] = prev.lastModified;
+  if (params.authEnv && process.env[params.authEnv]) {
+    headers["authorization"] = `Bearer ${process.env[params.authEnv]}`;
+  }
+
+  const res = await fetchFn(params.url, { headers });
+  if (res.status === 304) return { changed: false };
+  if (!res.ok) {
+    throw new Error(`HTTP ${res.status} fetching ${params.url}`);
+  }
+
+  const body = await res.text();
+  const nextHash = sha256Text(body);
+  const etag = res.headers.get("etag") ?? undefined;
+  const lastModified = res.headers.get("last-modified") ?? undefined;
+
+  if (prev && prev.hash === nextHash) {
+    params.state.urls[params.url] = { ...prev, etag: etag ?? prev.etag, lastModified: lastModified ?? prev.lastModified };
+    return { changed: false };
+  }
+
+  const isFirstObservation = !prev;
+  const diff = computeCompactDiff(prev?.content, body);
+  params.state.urls[params.url] = {
+    hash: nextHash,
+    etag,
+    lastModified,
+    content: body.slice(0, 64_000),
+  };
+
+  if (isFirstObservation && !params.triggerOnFirst) {
+    return { changed: false };
+  }
+
+  const task = TaskSchema.parse({
+    id: `url_${randomUUID().slice(0, 10)}`,
+    type: "url-changed",
+    title: `URL changed: ${params.url}`,
+    description: `Detected content change at ${params.url}\n\nDiff:\n${diff}`,
+    payload: {
+      url: params.url,
+      previousHash: prev?.hash,
+      currentHash: nextHash,
+      diff,
+      content: body.slice(0, 32_000),
+    },
+    createdAt: new Date().toISOString(),
+  });
+  return { changed: true, task };
+}
+
+export async function checkGitRefForChange(params: {
+  repo: string;
+  branch: string;
+  triggerOnFirst?: boolean;
+  state: WatchStateStore;
+}): Promise<{ changed: boolean; task?: Task }> {
+  const refSpec = params.branch === "HEAD" ? "HEAD" : `refs/heads/${params.branch}`;
+  const { stdout } = await execFileAsync("git", ["ls-remote", params.repo, refSpec], {
+    timeout: 15_000,
+    env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
+  });
+  const firstLine = stdout.trim().split(/\r?\n/)[0] ?? "";
+  const sha = firstLine.split(/\s+/)[0];
+  if (!sha || !/^[0-9a-f]{40}$/i.test(sha)) {
+    return { changed: false };
+  }
+
+  const key = `${params.repo}#${params.branch}`;
+  const prevSha = params.state.git[key];
+  if (prevSha === sha) return { changed: false };
+
+  params.state.git[key] = sha;
+  if (!prevSha && !params.triggerOnFirst) {
+    return { changed: false };
+  }
+
+  const shortSha = sha.slice(0, 8);
+  const task = TaskSchema.parse({
+    id: `git_${shortSha}_${randomUUID().slice(0, 6)}`,
+    type: "git-updated",
+    title: `New commit on ${params.branch} (${shortSha})`,
+    description: `Branch "${params.branch}" in ${params.repo} moved from ${prevSha ? prevSha.slice(0, 8) : "(initial)"} to ${shortSha}.`,
+    payload: {
+      repo: params.repo,
+      branch: params.branch,
+      previousSha: prevSha,
+      currentSha: sha,
+    },
+    createdAt: new Date().toISOString(),
+  });
+  return { changed: true, task };
+}
+
+async function snapshotLocalPathText(absPath: string): Promise<string> {
+  const info = await stat(absPath);
+  if (info.isFile()) {
+    return readFile(absPath, "utf8");
+  }
+  const entries = (await readdir(absPath, { withFileTypes: true }))
+    .filter((e) => !e.name.startsWith(".") && e.name !== "node_modules")
+    .sort((a, b) => a.name.localeCompare(b.name));
+  const chunks: string[] = [];
+  for (const entry of entries) {
+    const full = path.join(absPath, entry.name);
+    if (entry.isFile()) {
+      const content = await readFile(full, "utf8").catch(() => "");
+      chunks.push(`--- ${entry.name} ---\n${content}`);
+    }
+  }
+  return chunks.join("\n\n");
+}
+
+export async function checkPathForChange(params: {
+  targetPath: string;
+  triggerOnFirst?: boolean;
+  state: WatchStateStore;
+}): Promise<{ changed: boolean; task?: Task }> {
+  const absPath = path.resolve(params.targetPath);
+  if (!existsSync(absPath)) return { changed: false };
+
+  const content = await snapshotLocalPathText(absPath);
+  const nextHash = sha256Text(content);
+  const prev = params.state.files[absPath];
+  if (prev && prev.hash === nextHash) return { changed: false };
+
+  const isFirst = !prev;
+  const diff = computeCompactDiff(prev?.content, content);
+  params.state.files[absPath] = { hash: nextHash, content: content.slice(0, 64_000) };
+
+  if (isFirst && !params.triggerOnFirst) {
+    return { changed: false };
+  }
+
+  const rel = path.relative(process.cwd(), absPath) || absPath;
+  const task = TaskSchema.parse({
+    id: `file_${randomUUID().slice(0, 10)}`,
+    type: "file-changed",
+    title: `File changed: ${rel}`,
+    description: `Detected local change in ${rel}\n\nDiff:\n${diff}`,
+    payload: {
+      path: absPath,
+      relativePath: rel,
+      previousHash: prev?.hash,
+      currentHash: nextHash,
+      diff,
+      content: content.slice(0, 32_000),
+    },
+    createdAt: new Date().toISOString(),
+  });
+  return { changed: true, task };
+}
+
 function readBody(req: IncomingMessage): Promise<string> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
@@ -81,10 +299,13 @@ export interface WatchDaemonOptions {
   ir: CanonicalIR;
   engine: WorkflowEngine;
   repoPath?: string;
+  stateDir?: string;
+  channelOverride?: string;
   enableProxy?: boolean;
   port?: number;
   pollIntervalMs?: number;
   preventSleep?: boolean;
+  fetchImpl?: typeof fetch;
   onLog?: (msg: string) => void;
   onTaskRun?: (task: Task) => Promise<RunSummary>;
 }
@@ -93,6 +314,7 @@ export interface WatchDaemonHandle {
   port?: number;
   triggers: TriggerConfig[];
   preventSleepActive: boolean;
+  pollAllOnce: () => Promise<void>;
   stop: () => Promise<void>;
 }
 
@@ -100,6 +322,9 @@ export interface WatchDaemonHandle {
  * Lightweight local Trigger Watcher (`factory watch`) supporting:
  * - `webhook` HTTP POST trigger (+ `POST /resume` for async approvals)
  * - `github-issue-labeled` poller via `gh issue list`
+ * - `url-watch` HTTP(S) link / API / doc change observer (ETag + sha256 diff, zero LLM cost while unchanged)
+ * - `git-watch` remote branch commit observer (`git ls-remote`)
+ * - `file-watch` local file/directory change observer
  * - `cron` interval scheduler
  * - `--prevent-sleep` via macOS `caffeinate -is`
  */
@@ -108,7 +333,11 @@ export async function startWatchDaemon(opts: WatchDaemonOptions): Promise<WatchD
   const factoryName = opts.ir.factory.metadata.name;
   const triggers = opts.ir.factory.config.triggers;
   const timers: NodeJS.Timeout[] = [];
+  const pollers: Array<() => Promise<void>> = [];
   const seenIssueNumbers = new Set<number>();
+
+  const watchStatePath = opts.stateDir ? path.join(opts.stateDir, "watch-state.json") : undefined;
+  const watchState = await loadWatchState(watchStatePath);
 
   // Pre-seed seen GitHub issues from SQLite run history so restarts don't duplicate runs
   for (const run of opts.engine.store.listRuns(200)) {
@@ -124,16 +353,17 @@ export async function startWatchDaemon(opts: WatchDaemonOptions): Promise<WatchD
     }
     running = true;
     try {
-      log(`[watch] ⚡ Triggered "${factoryName}" for task "${task.title}" (${task.id})`);
+      log(`[watch] ${glyph.active} Triggered "${factoryName}" for task "${task.title}" (${task.id})`);
       const summary = await opts.engine.run(opts.ir, task, {
         repoPath: opts.repoPath,
         enableProxy: opts.enableProxy,
+        channelOverride: opts.channelOverride,
         onEvent: (ev) => {
           const prefix = ev.stepId ? `[${ev.runId} | ${ev.stepId}]` : `[${ev.runId}]`;
           log(`${prefix} ${ev.message}`);
         },
       });
-      log(`[watch] Finished ${summary.run.id}: ${summary.run.status}`);
+      log(`[watch] ${glyph.done} Finished ${summary.run.id}: ${summary.run.status}`);
       return summary;
     } finally {
       running = false;
@@ -152,7 +382,7 @@ export async function startWatchDaemon(opts: WatchDaemonOptions): Promise<WatchD
         preventSleepActive = false;
       });
       preventSleepActive = true;
-      log(`[watch] ☕ macOS caffeinate active (preventing idle/system sleep on AC power)`);
+      log(`[watch] ${glyph.ok} macOS caffeinate active (preventing idle/system sleep on AC power)`);
     } catch {
       preventSleepActive = false;
     }
@@ -209,6 +439,8 @@ export async function startWatchDaemon(opts: WatchDaemonOptions): Promise<WatchD
             runId: string;
             token: string;
             approved?: boolean;
+            revise?: boolean;
+            feedback?: string;
             answer?: string;
             response?: Record<string, unknown>;
           };
@@ -218,7 +450,10 @@ export async function startWatchDaemon(opts: WatchDaemonOptions): Promise<WatchD
             body.approved !== false,
             {
               enableProxy: opts.enableProxy,
+              channelOverride: opts.channelOverride,
               responsePayload: body.response ?? body.answer,
+              revise: body.revise,
+              feedback: body.feedback,
             },
           );
           res.writeHead(200, { "content-type": "application/json" });
@@ -251,9 +486,9 @@ export async function startWatchDaemon(opts: WatchDaemonOptions): Promise<WatchD
     });
 
     for (const p of allowedPaths) {
-      log(`[watch] 🌐 Webhook trigger listening on http://127.0.0.1:${listeningPort}${p}`);
+      log(`[watch] webhook  http://127.0.0.1:${listeningPort}${p}`);
     }
-    log(`[watch] 🔁 Resume endpoint listening on   http://127.0.0.1:${listeningPort}/resume`);
+    log(`[watch] resume   http://127.0.0.1:${listeningPort}/resume`);
   }
 
   // Poll github-issue-labeled triggers via gh CLI
@@ -276,7 +511,7 @@ export async function startWatchDaemon(opts: WatchDaemonOptions): Promise<WatchD
         ];
         if (ghRepo) args.push("--repo", ghRepo);
         const { stdout } = await execFileAsync("gh", args, {
-          cwd: opts.repoPath ?? process.cwd(),
+          cwd: opts.repoPath && !/^(https?|ssh|git|file):\/\//i.test(opts.repoPath) ? opts.repoPath : process.cwd(),
           timeout: 15_000,
         });
         const issues = JSON.parse(stdout) as Array<{
@@ -305,19 +540,125 @@ export async function startWatchDaemon(opts: WatchDaemonOptions): Promise<WatchD
         }
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
-        log(`[watch] GitHub poll (${label}) skipped: ${msg.split(/\r?\n/)[0]}`);
+        log(`[watch] github-issue (${label}) skipped: ${msg.split(/\r?\n/)[0]}`);
       }
     };
 
-    log(`[watch] 🏷️  Polling GitHub issues with label "${label}" every ${Math.round(pollMs / 1000)}s`);
+    pollers.push(pollOnce);
+    log(`[watch] github-issue  label="${label}" every ${Math.round(pollMs / 1000)}s`);
     timers.push(setInterval(() => void pollOnce(), pollMs));
+  }
+
+  // Poll url-watch triggers (links, docs, RSS, JSON APIs)
+  for (const trig of triggers.filter((t) => t.type === "url-watch")) {
+    const targetUrl = typeof trig.match?.url === "string" ? trig.match.url : "";
+    if (!targetUrl) continue;
+    const intervalMs = opts.pollIntervalMs ?? parseTriggerIntervalMs(
+      typeof trig.match?.interval === "string" ? trig.match.interval : "5m",
+      5 * 60_000,
+    );
+    const authEnv = typeof trig.match?.authEnv === "string" ? trig.match.authEnv : undefined;
+    const triggerOnFirst = trig.match?.triggerOnFirst === "true";
+
+    const pollOnce = async () => {
+      try {
+        const res = await checkUrlForChange({
+          url: targetUrl,
+          authEnv,
+          triggerOnFirst,
+          state: watchState,
+          fetchImpl: opts.fetchImpl,
+        });
+        await saveWatchState(watchStatePath, watchState);
+        if (res.changed && res.task) {
+          await executeTask(res.task);
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        log(`[watch] url-watch (${targetUrl}) error: ${msg}`);
+      }
+    };
+
+    pollers.push(pollOnce);
+    log(`[watch] url-watch  ${targetUrl} every ${Math.round(intervalMs / 1000)}s`);
+    // Capture initial baseline immediately (or fire if triggerOnFirst=true)
+    void pollOnce();
+    timers.push(setInterval(() => void pollOnce(), intervalMs));
+  }
+
+  // Poll git-watch triggers (remote branch commits)
+  for (const trig of triggers.filter((t) => t.type === "git-watch")) {
+    const repo = typeof trig.match?.repo === "string" ? trig.match.repo : opts.repoPath;
+    if (!repo) continue;
+    const branch = typeof trig.match?.branch === "string" ? trig.match.branch : "main";
+    const intervalMs = opts.pollIntervalMs ?? parseTriggerIntervalMs(
+      typeof trig.match?.interval === "string" ? trig.match.interval : "2m",
+      2 * 60_000,
+    );
+    const triggerOnFirst = trig.match?.triggerOnFirst === "true";
+
+    const pollOnce = async () => {
+      try {
+        const res = await checkGitRefForChange({
+          repo,
+          branch,
+          triggerOnFirst,
+          state: watchState,
+        });
+        await saveWatchState(watchStatePath, watchState);
+        if (res.changed && res.task) {
+          await executeTask(res.task);
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        log(`[watch] git-watch (${repo}#${branch}) error: ${msg.split(/\r?\n/)[0]}`);
+      }
+    };
+
+    pollers.push(pollOnce);
+    log(`[watch] git-watch  ${repo}#${branch} every ${Math.round(intervalMs / 1000)}s`);
+    void pollOnce();
+    timers.push(setInterval(() => void pollOnce(), intervalMs));
+  }
+
+  // Poll file-watch triggers (local file or directory)
+  for (const trig of triggers.filter((t) => t.type === "file-watch")) {
+    const targetPath = typeof trig.match?.path === "string" ? trig.match.path : "";
+    if (!targetPath) continue;
+    const intervalMs = opts.pollIntervalMs ?? parseTriggerIntervalMs(
+      typeof trig.match?.interval === "string" ? trig.match.interval : "5s",
+      5_000,
+    );
+    const triggerOnFirst = trig.match?.triggerOnFirst === "true";
+
+    const pollOnce = async () => {
+      try {
+        const res = await checkPathForChange({
+          targetPath,
+          triggerOnFirst,
+          state: watchState,
+        });
+        await saveWatchState(watchStatePath, watchState);
+        if (res.changed && res.task) {
+          await executeTask(res.task);
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        log(`[watch] file-watch (${targetPath}) error: ${msg}`);
+      }
+    };
+
+    pollers.push(pollOnce);
+    log(`[watch] file-watch  ${targetPath} every ${Math.round(intervalMs / 1000)}s`);
+    void pollOnce();
+    timers.push(setInterval(() => void pollOnce(), intervalMs));
   }
 
   // Schedule cron interval triggers
   for (const trig of triggers.filter((t) => t.type === "cron")) {
     const schedule = typeof trig.match?.schedule === "string" ? trig.match.schedule : "30m";
     const intervalMs = parseTriggerIntervalMs(schedule);
-    log(`[watch] ⏰ Cron trigger scheduled every ${Math.round(intervalMs / 1000)}s (${schedule})`);
+    log(`[watch] cron  every ${Math.round(intervalMs / 1000)}s (${schedule})`);
     timers.push(
       setInterval(() => {
         const task = TaskSchema.parse({
@@ -337,7 +678,7 @@ export async function startWatchDaemon(opts: WatchDaemonOptions): Promise<WatchD
 
   if (triggers.length === 0 || triggers.every((t) => t.type === "manual")) {
     log(
-      `${ui.yellow("[watch]")} Only "manual" trigger configured in ${path.basename(factoryName)}. Add a webhook, github-issue-labeled, or cron trigger via \`factory add trigger\`.`,
+      `${ui.yellow("[watch]")} Only "manual" trigger configured in ${path.basename(factoryName)}. Add a trigger via \`factory add trigger\`.`,
     );
   }
 
@@ -345,6 +686,11 @@ export async function startWatchDaemon(opts: WatchDaemonOptions): Promise<WatchD
     port: listeningPort,
     triggers,
     preventSleepActive,
+    pollAllOnce: async () => {
+      for (const p of pollers) {
+        await p();
+      }
+    },
     stop: async () => {
       for (const t of timers) clearInterval(t);
       if (caffeinateProc && !caffeinateProc.killed) {

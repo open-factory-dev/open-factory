@@ -5,7 +5,11 @@ import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { promisify } from "node:util";
-import { applyPatchAndPushInTempClone, buildGhPrCreateArgs } from "./index.js";
+import {
+  applyPatchAndPushInTempClone,
+  buildGhPrCreateArgs,
+  extractGithubRepoSlug,
+} from "./index.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -105,4 +109,24 @@ test("applyPatchAndPushInTempClone pushes branch to origin without touching dirt
   } finally {
     await rm(tmp, { recursive: true, force: true });
   }
+});
+
+test("extractGithubRepoSlug parses HTTPS, SSH, and plain owner/repo refs", () => {
+  assert.equal(
+    extractGithubRepoSlug("https://github.com/open-factory-dev/open-factory"),
+    "open-factory-dev/open-factory",
+  );
+  assert.equal(
+    extractGithubRepoSlug("https://github.com/open-factory-dev/open-factory.git"),
+    "open-factory-dev/open-factory",
+  );
+  assert.equal(
+    extractGithubRepoSlug("git@github.com:open-factory-dev/open-factory.git"),
+    "open-factory-dev/open-factory",
+  );
+  assert.equal(
+    extractGithubRepoSlug("open-factory-dev/open-factory"),
+    "open-factory-dev/open-factory",
+  );
+  assert.equal(extractGithubRepoSlug("/local/path/to/repo"), undefined);
 });

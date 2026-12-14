@@ -10,6 +10,8 @@ import {
   type Digest,
   type ExecutionTrace,
   type FactoryStep,
+  type HumanArtifactPreview,
+  type HumanChannel,
   type PublisherDriver,
   type SandboxDriver,
   type Task,
@@ -32,6 +34,7 @@ export interface ControlPlanePlugins {
   workers: Map<string, WorkerDriver>;
   verifiers: Map<string, VerifierDriver>;
   publishers: Map<string, PublisherDriver>;
+  channels?: Map<string, HumanChannel>;
 }
 
 export interface EngineEvent {
@@ -58,6 +61,8 @@ export interface RunOptions {
   publisherFilter?: string[];
   repoPath?: string;
   enableProxy?: boolean;
+  /** Override the channel/worker used for `approve` steps (e.g., swap slack-approval -> manual-approval). */
+  channelOverride?: string;
 }
 
 export interface ResumeOptions extends RunOptions {
@@ -116,10 +121,22 @@ export class WorkflowEngine {
     const runId = `run_${randomUUID().slice(0, 12)}`;
     const now = new Date().toISOString();
 
+    const effectiveRepoPath =
+      opts.repoPath ??
+      (typeof task.payload.repoPath === "string"
+        ? path.resolve(this.workspaceRoot, task.payload.repoPath)
+        : undefined);
+
+    // Persist repo reference on task payload so paused runs retain PR target across resume()
+    const storedTask: Task =
+      effectiveRepoPath && typeof task.payload._repoRef !== "string"
+        ? { ...task, payload: { ...task.payload, _repoRef: effectiveRepoPath } }
+        : task;
+
     this.store.createRun({
       id: runId,
       factoryName: ir.factory.metadata.name,
-      task,
+      task: storedTask,
       ir,
       status: "RUNNING",
       totalCostUsd: 0,
@@ -128,19 +145,13 @@ export class WorkflowEngine {
 
     const taskRef = await this.cas.put(
       "task.json",
-      JSON.stringify(task, null, 2),
+      JSON.stringify(storedTask, null, 2),
       "application/json",
     );
 
     const artifactMap: Record<string, ArtifactRef> = {
       task: taskRef,
     };
-
-    const effectiveRepoPath =
-      opts.repoPath ??
-      (typeof task.payload.repoPath === "string"
-        ? path.resolve(this.workspaceRoot, task.payload.repoPath)
-        : undefined);
 
     if (effectiveRepoPath) {
       const repoRef = await snapshotRepoToCas(effectiveRepoPath, this.cas);
@@ -156,10 +167,10 @@ export class WorkflowEngine {
     opts.onEvent?.({
       type: "run:started",
       runId,
-      message: `Started workflow "${ir.factory.metadata.name}" for task "${task.title}"`,
+      message: `Started workflow "${ir.factory.metadata.name}" for task "${storedTask.title}"`,
     });
 
-    return this.executeFromIndex(runId, ir, task, artifactMap, 0, {
+    return this.executeFromIndex(runId, ir, storedTask, artifactMap, 0, {
       ...opts,
       repoPath: effectiveRepoPath,
     });
@@ -320,8 +331,19 @@ export class WorkflowEngine {
         },
       });
 
+      const restoredRepoPath =
+        opts.repoPath ??
+        (typeof run.task.payload._repoRef === "string" ? run.task.payload._repoRef : undefined);
       this.store.updateRun(runId, { status: "RUNNING", resumeToken: undefined });
-      return this.executeFromIndex(runId, run.ir, run.task, artifactMap, loopIdx, opts, feedbackText);
+      return this.executeFromIndex(
+        runId,
+        run.ir,
+        run.task,
+        artifactMap,
+        loopIdx,
+        { ...opts, repoPath: restoredRepoPath },
+        feedbackText,
+      );
     }
 
     if (!approved) {
@@ -362,8 +384,13 @@ export class WorkflowEngine {
       artifactMap["answers"] = answersRef;
     }
 
+    const restoredRepoPath =
+      opts.repoPath ??
+      (typeof run.task.payload._repoRef === "string" ? run.task.payload._repoRef : undefined);
+    const resumeOpts: RunOptions = { ...opts, repoPath: restoredRepoPath };
+
     this.store.updateRun(runId, { status: "RUNNING", resumeToken: undefined });
-    return this.executeFromIndex(runId, run.ir, run.task, artifactMap, currentIdx + 1, opts);
+    return this.executeFromIndex(runId, run.ir, run.task, artifactMap, currentIdx + 1, resumeOpts);
   }
 
   private async executeFromIndex(
@@ -1216,22 +1243,79 @@ export class WorkflowEngine {
     signal: AbortSignal,
     opts: RunOptions,
   ): Promise<{ awaitingHuman: boolean; resumeToken?: string }> {
-    const workerDriver = this.plugins.workers.get(step.worker);
-    if (!workerDriver) {
-      throw new Error(`No external WorkerDriver registered for "${step.worker}"`);
-    }
-
+    const effectiveTarget = opts.channelOverride ?? step.worker;
     const stepInputs = this.resolveStepInputs(step.inputs, artifactMap);
     const startedAt = new Date().toISOString();
     const execId = `${runId}:${step.id}:${iteration}`;
 
+    // 1. Prefer a registered HumanChannel SPI plugin if present
+    const channel = this.plugins.channels?.get(effectiveTarget);
+    if (channel) {
+      const token = `approve_${randomUUID().slice(0, 12)}`;
+      const seenDigests = new Set<string>();
+      const previews: HumanArtifactPreview[] = [];
+      for (const ref of Object.values(stepInputs)) {
+        if (seenDigests.has(ref.digest)) continue;
+        if (ref.name === "task.json" || ref.name === "repo.bundle") continue;
+        seenDigests.add(ref.digest);
+        const localPath = this.cas.resolveLocalPath(ref);
+        let preview: string | undefined;
+        try {
+          const text = await readFile(localPath, "utf8");
+          preview = text.length > 2500 ? `${text.slice(0, 2500)}\n…` : text;
+        } catch {
+          // binary or remote artifact
+        }
+        previews.push({ name: ref.name, digest: ref.digest, localPath, preview });
+      }
+
+      const startMs = Date.now();
+      await channel.present(
+        {
+          runId,
+          stepId: step.id,
+          resumeToken: token,
+          prompt: step.prompt,
+          canRevise: Boolean(step.onReject?.loopTo),
+          loopTo: step.onReject?.loopTo,
+          artifacts: previews,
+        },
+        signal,
+      );
+
+      this.store.recordStepExecution({
+        id: execId,
+        runId,
+        stepId: step.id,
+        stepKind: step.kind,
+        iteration,
+        status: "AWAITING_HUMAN",
+        inputs: stepInputs,
+        outputs: {},
+        trace: { workerId: `channel:${effectiveTarget}`, exitCode: 0 },
+        usage: { durationMs: Date.now() - startMs, metering: "worker-reported" },
+        startedAt,
+      });
+      return { awaitingHuman: true, resumeToken: token };
+    }
+
+    // 2. Fallback to WorkerDriver (manual-approval, slack-approval, or JSON-RPC worker)
+    const workerDriver = this.plugins.workers.get(effectiveTarget);
+    if (!workerDriver) {
+      throw new Error(`No HumanChannel or WorkerDriver registered for "${effectiveTarget}"`);
+    }
+
     const result = await workerDriver.execute({
       runId,
       stepId: step.id,
-      workerRef: step.worker,
+      workerRef: effectiveTarget,
       prompt: step.prompt,
       inputs: stepInputs,
-      context: { iteration },
+      context: {
+        iteration,
+        canRevise: Boolean(step.onReject?.loopTo),
+        ...(step.onReject?.loopTo ? { loopTo: step.onReject.loopTo } : {}),
+      },
       signal,
     });
 
