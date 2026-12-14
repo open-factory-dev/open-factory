@@ -1,7 +1,12 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import type { ArtifactRef } from "@open-factory/spec";
-import { buildSlackApprovalBlocks, SlackApprovalWorkerDriver } from "./index.js";
+import {
+  buildSlackApprovalBlocks,
+  parseSlackSocketEnvelope,
+  SlackApprovalWorkerDriver,
+  SlackHumanChannel,
+} from "./index.js";
 
 const SAMPLE_ARTIFACT: ArtifactRef = {
   name: "spec.md",
@@ -121,5 +126,121 @@ describe("SlackApprovalWorkerDriver", () => {
       if (prevToken !== undefined) process.env.SLACK_BOT_TOKEN = prevToken;
     }
     assert.ok(driver.handshake.capabilities.includes("worker.slack"));
+  });
+
+  it("SlackHumanChannel posts inline spec.md preview + buttons and parses Socket Mode button clicks & thread replies", async () => {
+    let postedBody: Record<string, unknown> | undefined;
+    const acked: string[] = [];
+    let messageHandler: ((ev: { data: string }) => void) | undefined;
+
+    class MockWebSocket {
+      constructor(public url: string) {}
+      addEventListener(type: string, fn: (ev: { data: string }) => void) {
+        if (type === "message") messageHandler = fn;
+      }
+      send(data: string) {
+        acked.push(data);
+      }
+      close() {}
+    }
+
+    const mockFetch = (async (url: string | URL | Request, init?: RequestInit) => {
+      const target = String(url);
+      if (target.includes("chat.postMessage")) {
+        postedBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        return new Response(JSON.stringify({ ok: true, ts: "1734000000.000200" }), { status: 200 });
+      }
+      if (target.includes("apps.connections.open")) {
+        return new Response(JSON.stringify({ ok: true, url: "wss://mock.slack.test/socket" }), { status: 200 });
+      }
+      return new Response("not found", { status: 404 });
+    }) as typeof fetch;
+
+    const channel = new SlackHumanChannel({
+      botToken: "xoxb-test",
+      appToken: "xapp-test",
+      channel: "C123",
+      fetchImpl: mockFetch,
+      webSocketCtor: MockWebSocket as unknown as typeof WebSocket,
+    });
+
+    await channel.present({
+      runId: "run_slk_1",
+      stepId: "clarify",
+      resumeToken: "tok_slk_1",
+      prompt: "Review spec",
+      canRevise: true,
+      loopTo: "spec",
+      artifacts: [
+        { name: "spec.md", digest: "sha256:abcdef0123456789", preview: "# Spec\nAdd OAuth2 PKCE" },
+      ],
+    });
+
+    assert.ok(JSON.stringify(postedBody).includes("Add OAuth2 PKCE"));
+    assert.ok(JSON.stringify(postedBody).includes("of_approve"));
+    assert.ok(JSON.stringify(postedBody).includes("of_revise"));
+
+    const received: Array<{ runId: string; decision: string; text?: string; actor?: string }> = [];
+    const stop = await channel.listen((resp) => {
+      received.push(resp);
+    });
+
+    messageHandler?.({
+      data: JSON.stringify({
+        envelope_id: "env_1",
+        type: "interactive",
+        payload: {
+          type: "block_actions",
+          user: { username: "dev1" },
+          actions: [
+            {
+              action_id: "of_approve",
+              value: JSON.stringify({ runId: "run_slk_1", resumeToken: "tok_slk_1" }),
+            },
+          ],
+        },
+      }),
+    });
+
+    messageHandler?.({
+      data: JSON.stringify({
+        envelope_id: "env_2",
+        type: "events_api",
+        payload: {
+          event: {
+            type: "message",
+            thread_ts: "1734000000.000200",
+            user: "U999",
+            text: "/revise Add SAML support too",
+          },
+        },
+      }),
+    });
+
+    await new Promise((r) => setTimeout(r, 10));
+    await stop();
+
+    assert.equal(acked.length, 2);
+    assert.equal(received.length, 2);
+    assert.equal(received[0]!.decision, "approve");
+    assert.equal(received[0]!.actor, "dev1");
+    assert.equal(received[1]!.decision, "revise");
+    assert.equal(received[1]!.text, "Add SAML support too");
+
+    const threadMap = new Map([["ts1", { runId: "r1", resumeToken: "t1", stepId: "clarify" }]]);
+    const plain = parseSlackSocketEnvelope(
+      {
+        type: "events_api",
+        payload: { event: { type: "message", thread_ts: "ts1", user: "U1", text: "Use Okta" } },
+      },
+      threadMap,
+    );
+    assert.deepEqual(plain, {
+      runId: "r1",
+      resumeToken: "t1",
+      decision: "approve",
+      text: "Use Okta",
+      actor: "U1",
+    });
   });
 });

@@ -52,12 +52,13 @@ import {
   writeLockfile,
   writeOciPackLayout,
 } from "@open-factory/pack";
+import { GithubCommentHumanChannel } from "@open-factory/channel-github-comment";
 import { GithubPrPublisherDriver } from "@open-factory/publisher-github-pr";
 import { NotifyPublisherDriver } from "@open-factory/publisher-notify";
 import { DockerSandboxDriver, LocalProcessSandboxDriver } from "@open-factory/sandbox-docker";
 import { FirecrackerSandboxDriver } from "@open-factory/sandbox-firecracker";
 import { TestcontainersVerifierDriver } from "@open-factory/verifier-testcontainers";
-import { SlackApprovalWorkerDriver } from "@open-factory/worker-slack-approval";
+import { SlackApprovalWorkerDriver, SlackHumanChannel } from "@open-factory/worker-slack-approval";
 import { checkMissingEnvFromExample, loadDotEnv } from "./env.js";
 import {
   PromptCancelledError,
@@ -158,6 +159,10 @@ function createDefaultPlugins(stateDir: string, workspaceRoot: string): ControlP
     workers: new Map<string, WorkerDriver>([
       ["manual-approval", manualApprover],
       ["slack-approval", slackApprover],
+    ]),
+    channels: new Map<string, import("@open-factory/spec").HumanChannel>([
+      ["github-comment", new GithubCommentHumanChannel()],
+      ["slack-approval", new SlackHumanChannel()],
     ]),
     verifiers: new Map([
       ["testcontainers", verifier],

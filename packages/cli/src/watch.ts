@@ -334,6 +334,7 @@ export async function startWatchDaemon(opts: WatchDaemonOptions): Promise<WatchD
   const triggers = opts.ir.factory.config.triggers;
   const timers: NodeJS.Timeout[] = [];
   const pollers: Array<() => Promise<void>> = [];
+  const channelStops: Array<() => Promise<void> | void> = [];
   const seenIssueNumbers = new Set<number>();
 
   const watchStatePath = opts.stateDir ? path.join(opts.stateDir, "watch-state.json") : undefined;
@@ -676,6 +677,54 @@ export async function startWatchDaemon(opts: WatchDaemonOptions): Promise<WatchD
     );
   }
 
+  // Attach bidirectional HumanChannel.listen() listeners for approve steps used by this factory
+  const activeChannelNames = new Set<string>();
+  for (const step of opts.ir.factory.config.workflow.steps) {
+    if (step.kind === "approve") {
+      activeChannelNames.add(opts.channelOverride ?? step.worker);
+    }
+  }
+  for (const chName of activeChannelNames) {
+    const channel = opts.engine.plugins.channels?.get(chName);
+    if (!channel?.listen) continue;
+    try {
+      const unsub = await channel.listen(async (resp) => {
+        log(
+          `[watch] ${glyph.active} Channel "${chName}" received "${resp.decision}" for ${resp.runId}${resp.actor ? ` (by ${resp.actor})` : ""}`,
+        );
+        try {
+          const summary = await opts.engine.resume(
+            resp.runId,
+            resp.resumeToken,
+            resp.decision === "approve",
+            {
+              enableProxy: opts.enableProxy,
+              channelOverride: opts.channelOverride,
+              revise: resp.decision === "revise",
+              feedback: resp.decision === "revise" ? resp.text : undefined,
+              responsePayload: resp.decision === "approve" ? resp.text : undefined,
+              onEvent: (ev) => {
+                const prefix = ev.stepId ? `[${ev.runId} | ${ev.stepId}]` : `[${ev.runId}]`;
+                log(`${prefix} ${ev.message}`);
+              },
+            },
+          );
+          log(`[watch] ${glyph.done} Resumed ${summary.run.id}: ${summary.run.status}`);
+        } catch (err) {
+          log(
+            `[watch] Channel "${chName}" resume error: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+      });
+      if (unsub) channelStops.push(unsub);
+      log(`[watch] channel  "${chName}" listening for approval replies`);
+    } catch (err) {
+      log(
+        `[watch] Channel "${chName}" listener skipped: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+
   if (triggers.length === 0 || triggers.every((t) => t.type === "manual")) {
     log(
       `${ui.yellow("[watch]")} Only "manual" trigger configured in ${path.basename(factoryName)}. Add a trigger via \`factory add trigger\`.`,
@@ -693,6 +742,9 @@ export async function startWatchDaemon(opts: WatchDaemonOptions): Promise<WatchD
     },
     stop: async () => {
       for (const t of timers) clearInterval(t);
+      for (const stopCh of channelStops) {
+        await Promise.resolve(stopCh()).catch(() => undefined);
+      }
       if (caffeinateProc && !caffeinateProc.killed) {
         caffeinateProc.kill("SIGTERM");
       }

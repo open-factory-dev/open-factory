@@ -1,0 +1,52 @@
+apiVersion: factory.oss/v1alpha1
+kind: Factory
+metadata:
+  name: bugfix-verified
+  labels:
+    managedBy: open-factory
+    pack: official
+config:
+  sandboxes:
+    default:
+      driver: local
+      image: ghcr.io/open-factory-dev/agent-sandbox:latest
+      egress: allowlist
+      env:
+        FACTORY_AGENT: claude
+  workflow:
+    budget:
+      maxDuration: 20m
+      maxCostUsd: 5
+      enforceProxyMetering: false
+    steps:
+      - id: implement
+        kind: work
+        sandbox: default
+        worker: open-factory-coding-agent
+        prompt: ./prompts/implement.md
+        inputs:
+          - task
+          - repo
+        outputs:
+          - changes
+      - id: grade-holdout
+        kind: verify
+        verifier: testcontainers
+        holdoutSuite: ./holdout
+        inputs:
+          - repo
+          - implement.changes
+        outputs: []
+        onFailure:
+          loopTo: implement
+          maxIterations: 3
+  triggers:
+    - type: manual
+  publishers:
+    - name: github-pr
+      driver: github-pr
+      requireGates:
+        - release-gate
+      options:
+        base: main
+        dryRun: true

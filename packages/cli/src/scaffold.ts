@@ -935,10 +935,14 @@ export async function runInitCommand(
             railLine(`${glyph.ok} Added work "${id}" (${access} → ${isReadOnly ? `${outName}.md` : "changes.patch"})`);
           }
         } else if (pick === "approve") {
-          const channel = await askInline<"slack-approval" | "manual-approval">("Channel", [
-            { value: "slack-approval", label: "slack-approval", hint: "Slack Block Kit card + zero-cost pause" },
-            { value: "manual-approval", label: "manual-approval", hint: "CLI / Studio pause & resume" },
-          ]);
+          const channel = await askInline<"manual-approval" | "github-comment" | "slack-approval">(
+            "Channel",
+            [
+              { value: "manual-approval", label: "cli", hint: "interactive `factory resume` (zero setup)" },
+              { value: "github-comment", label: "github-comment", hint: "review & reply /approve on GitHub issue/PR" },
+              { value: "slack-approval", label: "slack", hint: "Slack Block Kit card + Socket Mode buttons/replies" },
+            ],
+          );
           const id = slugify(await askText("Step ID", uniqueStepId("clarify", steps)));
           const prompt = await askText(
             "Prompt",
@@ -1359,17 +1363,20 @@ export async function runAddCommand(
         outputs: [outName],
       });
     } else if (sub === "approve") {
-      const channel: "slack-approval" | "manual-approval" =
+      const channel: "slack-approval" | "github-comment" | "manual-approval" =
         flags.channel === "slack" || flags.channel === "slack-approval"
           ? "slack-approval"
-          : flags.channel === "manual" || flags.channel === "manual-approval"
-            ? "manual-approval"
-            : nonInteractive
-              ? "slack-approval"
-              : await askInline("Channel", [
-                  { value: "slack-approval", label: "slack-approval" },
-                  { value: "manual-approval", label: "manual-approval" },
-                ]);
+          : flags.channel === "github" || flags.channel === "github-comment"
+            ? "github-comment"
+            : flags.channel === "manual" || flags.channel === "manual-approval"
+              ? "manual-approval"
+              : nonInteractive
+                ? "manual-approval"
+                : await askInline("Channel", [
+                    { value: "manual-approval", label: "cli" },
+                    { value: "github-comment", label: "github-comment" },
+                    { value: "slack-approval", label: "slack" },
+                  ]);
       const id = slugify(nameArg ?? uniqueStepId("clarify", steps));
       const prompt =
         typeof flags.prompt === "string"

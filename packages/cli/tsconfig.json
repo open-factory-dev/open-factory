@@ -11,6 +11,7 @@
     { "path": "../core" },
     { "path": "../../plugins/worker-oci" },
     { "path": "../../plugins/worker-slack-approval" },
+    { "path": "../../plugins/channel-github-comment" },
     { "path": "../../plugins/sandbox-docker" },
     { "path": "../../plugins/sandbox-firecracker" },
     { "path": "../../plugins/verifier-testcontainers" },

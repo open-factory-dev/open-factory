@@ -819,4 +819,96 @@ config:
       await rm(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it("validates all 3 official starter packs and resumes paused runs via bidirectional HumanChannel.listen() in factory watch", async () => {
+    // 1. Validate all 3 official packs under packs/
+    for (const pack of ["spec-to-pr", "bugfix-verified", "pr-security-review"]) {
+      const code = await runCli(["validate", "-f", path.resolve(process.cwd(), "packs", pack, "factory.yaml")]);
+      assert.equal(code, 0, `Official pack "${pack}" failed validation`);
+    }
+
+    // 2. Verify startWatchDaemon wires HumanChannel.listen() to WorkflowEngine.resume()
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), "of-v08-watch-ch-"));
+    let emitReply:
+      | ((resp: {
+          runId: string;
+          resumeToken: string;
+          decision: "approve" | "revise" | "reject";
+          text?: string;
+          actor?: string;
+        }) => Promise<void> | void)
+      | undefined;
+
+    const mockChannel: import("@open-factory/spec").HumanChannel = {
+      handshake: { spiVersion: SPI_VERSION, name: "demo-ch", capabilities: ["channel.listen"] },
+      async present() {},
+      async listen(onResponse) {
+        emitReply = onResponse;
+        return async () => {};
+      },
+    };
+
+    const engine = new WorkflowEngine({
+      stateDir: path.join(tmpDir, ".factory"),
+      workspaceRoot: tmpDir,
+      plugins: {
+        sandboxes: new Map(),
+        workers: new Map(),
+        verifiers: new Map(),
+        publishers: new Map(),
+        channels: new Map([["demo-ch", mockChannel]]),
+      },
+    });
+
+    const ir: CanonicalIR = {
+      irVersion: "v1alpha1",
+      pinnedDigests: {},
+      gates: [],
+      factory: {
+        apiVersion: "factory.oss/v1alpha1",
+        kind: "Factory",
+        metadata: { name: "ch-watch-demo", labels: {} },
+        config: {
+          triggers: [{ type: "manual" }],
+          sandboxes: {},
+          workflow: {
+            steps: [
+              { id: "clarify", kind: "approve", worker: "demo-ch", inputs: ["task"] },
+            ],
+          },
+          publishers: [],
+        },
+      },
+    };
+
+    const daemon = await startWatchDaemon({ ir, engine, onLog: () => {} });
+    try {
+      const paused = await engine.run(ir, {
+        id: "t-ch-1",
+        type: "ad-hoc",
+        title: "Approve via channel",
+        description: "",
+        payload: {},
+        createdAt: new Date().toISOString(),
+      });
+      assert.equal(paused.run.status, "AWAITING_HUMAN");
+      assert.ok(emitReply);
+
+      // Simulate an inbound reply arriving from Slack / GitHub comments!
+      await emitReply!({
+        runId: paused.run.id,
+        resumeToken: paused.run.resumeToken!,
+        decision: "approve",
+        text: "Ship it",
+        actor: "reviewer",
+      });
+
+      const updated = engine.store.getRun(paused.run.id);
+      assert.equal(updated?.status, "SUCCEEDED");
+    } finally {
+      await daemon.stop();
+      engine.store.close();
+      await rm(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

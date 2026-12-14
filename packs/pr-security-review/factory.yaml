@@ -1,0 +1,39 @@
+apiVersion: factory.oss/v1alpha1
+kind: Factory
+metadata:
+  name: pr-security-review
+  labels:
+    managedBy: open-factory
+    pack: official
+config:
+  sandboxes:
+    default:
+      driver: local
+      image: ghcr.io/open-factory-dev/agent-sandbox:latest
+      egress: allowlist
+      env:
+        FACTORY_AGENT: claude
+  workflow:
+    budget:
+      maxDuration: 15m
+      maxCostUsd: 3
+      enforceProxyMetering: false
+    steps:
+      - id: security-review
+        kind: work
+        sandbox: default
+        worker: open-factory-coding-agent
+        prompt: ./prompts/security-review.md
+        inputs:
+          - task
+          - repo
+        outputs:
+          - review
+  triggers:
+    - type: manual
+  publishers:
+    - name: notify
+      driver: notify
+      requireGates:
+        - security-gate
+      options: {}

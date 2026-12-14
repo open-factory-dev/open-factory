@@ -1,0 +1,17 @@
+apiVersion: factory.oss/v1alpha1
+kind: Gate
+metadata:
+  name: release-gate
+spec:
+  engine: builtin
+  rules:
+    - id: require-verified-attestations
+      field: ledger.verifiedSignerCount
+      op: ">="
+      value: 1
+      message: At least one verified Control-Plane Ed25519 attestation is required
+    - id: require-holdout-pass
+      field: ledger.summaries.eval.passRate
+      op: "=="
+      value: 1
+      message: Hidden holdout verification must achieve 100% pass rate

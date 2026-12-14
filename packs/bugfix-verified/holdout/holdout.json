@@ -1,0 +1,4 @@
+{
+  "command": ["node", "--test", "./verify.test.mjs"],
+  "description": "Out-of-band holdout regression check for bugfix-verified pack"
+}

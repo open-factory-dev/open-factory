@@ -1,0 +1,69 @@
+name: Publish Official OCI Packs & Agent Sandbox
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "OCI tag to publish (e.g. v1)"
+        required: false
+        default: "v1"
+
+permissions:
+  contents: read
+  packages: write
+  id-token: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install & build
+        run: |
+          npm ci
+          npm run build
+
+      - name: Validate official packs
+        run: |
+          for pack in spec-to-pr bugfix-verified pr-security-review; do
+            node packages/cli/dist/bin.js validate -f "packs/${pack}/factory.yaml"
+          done
+
+      - name: Push official OCI Factory Packs to GHCR
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PACK_TAG: ${{ github.event.inputs.tag || github.ref_name }}
+        run: |
+          for pack in spec-to-pr bugfix-verified pr-security-review; do
+            node packages/cli/dist/bin.js pack push \
+              -f "packs/${pack}/factory.yaml" \
+              --to "oci://ghcr.io/${GITHUB_REPOSITORY_OWNER}/${pack}:${PACK_TAG}" \
+              --token "${GHCR_TOKEN}"
+          done
+
+      - name: Login to GHCR for Docker image
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build & push official agent-sandbox Docker image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/agent-sandbox/Dockerfile
+          push: true
+          tags: |
+            ghcr.io/${{ github.repository_owner }}/agent-sandbox:latest
+            ghcr.io/${{ github.repository_owner }}/agent-sandbox:${{ github.event.inputs.tag || github.ref_name }}

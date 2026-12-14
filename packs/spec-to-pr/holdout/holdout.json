@@ -1,0 +1,4 @@
+{
+  "command": ["node", "--test", "./spec.test.mjs"],
+  "description": "Out-of-band holdout verification for spec-to-pr pack"
+}
