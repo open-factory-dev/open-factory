@@ -95,6 +95,31 @@ export async function writeDotEnvExample(dir: string, keys: Array<{ key: string;
   await writeFile(path.join(dir, ".env.example"), lines.join("\n"), "utf8");
 }
 
+/**
+ * Inspects `<dir>/.env.example` (if present) and returns which declared environment
+ * variables are currently unset in `process.env`.
+ */
+export async function checkMissingEnvFromExample(
+  dir: string,
+): Promise<{ declared: string[]; missing: string[] }> {
+  const examplePath = path.join(dir, ".env.example");
+  if (!existsSync(examplePath)) return { declared: [], missing: [] };
+  const raw = await readFile(examplePath, "utf8");
+  const declared: string[] = [];
+  for (const line of raw.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    const eq = trimmed.indexOf("=");
+    if (eq <= 0) continue;
+    const key = trimmed.slice(0, eq).trim();
+    if (/^[A-Z0-9_]+$/.test(key) && !declared.includes(key)) {
+      declared.push(key);
+    }
+  }
+  const missing = declared.filter((k) => !process.env[k]);
+  return { declared, missing };
+}
+
 export interface DetectedContext {
   agent: "claude" | "codex" | "gemini";
   agentInstalled: boolean;

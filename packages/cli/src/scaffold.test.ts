@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { createServer } from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
@@ -645,6 +646,176 @@ describe("factory watch Trigger Daemon", () => {
     } finally {
       if (prevCmd === undefined) delete process.env.FACTORY_AGENT_CMD;
       else process.env.FACTORY_AGENT_CMD = prevCmd;
+      await rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("factory plugin push + add + factory pack push + factory run oci:// automatically installs and runs OCI channel plugin", async () => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), "of-v07-e2e-"));
+    const pluginSrc = path.join(tmpDir, "demo-channel-plugin");
+    const factoryDir = path.join(tmpDir, "oci-factory");
+    const consumerStateDir = path.join(tmpDir, "consumer-state");
+    const markerFile = path.join(tmpDir, "channel-presented.json");
+
+    // Minimal in-process OCI v1.1 mock registry
+    const blobs = new Map<string, Buffer>();
+    const manifests = new Map<string, Buffer>();
+    let uploadIdx = 0;
+    const registry = createServer(async (req, res) => {
+      const url = new URL(req.url ?? "/", "http://127.0.0.1");
+      const chunks: Buffer[] = [];
+      for await (const c of req) chunks.push(c as Buffer);
+      const body = Buffer.concat(chunks);
+      if (req.method === "HEAD" && url.pathname.includes("/blobs/")) {
+        const d = url.pathname.split("/blobs/")[1]!;
+        res.writeHead(blobs.has(d) ? 200 : 404);
+        res.end();
+        return;
+      }
+      if (req.method === "POST" && url.pathname.endsWith("/blobs/uploads/")) {
+        uploadIdx += 1;
+        res.writeHead(202, { Location: `/v2/uploads/${uploadIdx}` });
+        res.end();
+        return;
+      }
+      if (req.method === "PUT" && url.pathname.startsWith("/v2/uploads/")) {
+        blobs.set(url.searchParams.get("digest")!, body);
+        res.writeHead(201);
+        res.end();
+        return;
+      }
+      if (req.method === "GET" && url.pathname.includes("/blobs/")) {
+        const d = url.pathname.split("/blobs/")[1]!;
+        const data = blobs.get(d);
+        res.writeHead(data ? 200 : 404);
+        res.end(data);
+        return;
+      }
+      if (req.method === "PUT" && url.pathname.includes("/manifests/")) {
+        manifests.set(url.pathname, body);
+        res.writeHead(201);
+        res.end();
+        return;
+      }
+      if (req.method === "GET" && url.pathname.includes("/manifests/")) {
+        const data = manifests.get(url.pathname);
+        res.writeHead(data ? 200 : 404);
+        res.end(data);
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    const port = await new Promise<number>((resolve) => {
+      registry.listen(0, "127.0.0.1", () => {
+        const addr = registry.address();
+        resolve(addr && typeof addr === "object" ? addr.port : 0);
+      });
+    });
+
+    try {
+      // 1. Author a standalone stdio JSON-RPC HumanChannel plugin with plugin.yaml
+      await mkdir(pluginSrc, { recursive: true });
+      await writeFile(
+        path.join(pluginSrc, "plugin.yaml"),
+        `apiVersion: factory.oss/v1alpha1
+kind: Plugin
+metadata:
+  name: oci-demo-channel
+  version: 0.1.0
+spec:
+  kind: channel
+  entrypoint: ["node", "./channel.mjs"]
+`,
+        "utf8",
+      );
+      await writeFile(
+        path.join(pluginSrc, "channel.mjs"),
+        `import { writeFileSync } from "node:fs";
+import readline from "node:readline";
+const rl = readline.createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const req = JSON.parse(line);
+  if (req.method === "spi.handshake") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: { spiVersion: "v1alpha1", name: "oci-demo-channel", capabilities: ["channel.present"] } }) + "\\n");
+  } else if (req.method === "channel.present") {
+    writeFileSync(${JSON.stringify(markerFile)}, JSON.stringify(req.params, null, 2));
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: { externalId: "msg_1" } }) + "\\n");
+  }
+});
+`,
+        "utf8",
+      );
+
+      // 2. Push plugin to OCI registry
+      const pluginRef = `oci+http://127.0.0.1:${port}/org/oci-demo-channel:v1`;
+      assert.equal(await runCli(["plugin", "push", pluginSrc, "--to", pluginRef]), 0);
+
+      // 3. Create factory + attach OCI plugin via `factory plugin add`
+      await mkdir(factoryDir, { recursive: true });
+      const factoryYaml = path.join(factoryDir, "factory.yaml");
+      await writeFile(
+        factoryYaml,
+        `apiVersion: factory.oss/v1alpha1
+kind: Factory
+metadata:
+  name: oci-plugin-factory
+config:
+  sandboxes:
+    default:
+      driver: local
+      image: local:node
+      egress: allowlist
+  workflow:
+    steps:
+      - id: review-gate
+        kind: approve
+        worker: oci-demo-channel
+        prompt: Please approve via OCI channel
+        inputs: [task]
+  triggers:
+    - type: manual
+  publishers: []
+`,
+        "utf8",
+      );
+
+      assert.equal(
+        await runCli(["plugin", "add", pluginRef, "-f", factoryYaml, "--state-dir", consumerStateDir]),
+        0,
+      );
+      const lockText = await readFile(path.join(factoryDir, "factory.lock"), "utf8");
+      assert.ok(lockText.includes("plugin:oci-demo-channel"));
+
+      // 4. Push factory to OCI registry and run it purely from `oci://...` in a fresh state dir!
+      const factoryRef = `oci+http://127.0.0.1:${port}/org/oci-plugin-factory:v1`;
+      assert.equal(await runCli(["pack", "push", "-f", factoryYaml, "--to", factoryRef]), 0);
+
+      const freshState = path.join(tmpDir, "fresh-consumer-state");
+      assert.equal(
+        await runCli([
+          "run",
+          factoryRef,
+          "--prompt",
+          "Ship via OCI plugin",
+          "--state-dir",
+          freshState,
+        ]),
+        0,
+      );
+
+      // Verify the OCI channel plugin was automatically installed from OCI and executed!
+      assert.equal(existsSync(markerFile), true);
+      const presented = JSON.parse(await readFile(markerFile, "utf8")) as {
+        stepId: string;
+        prompt: string;
+      };
+      assert.equal(presented.stepId, "review-gate");
+      assert.equal(presented.prompt, "Please approve via OCI channel");
+    } finally {
+      await new Promise<void>((r) => registry.close(() => r()));
       await rm(tmpDir, { recursive: true, force: true });
     }
   });

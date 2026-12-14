@@ -140,12 +140,16 @@ test("pushOciPack and pullOciPack round-trip over OCI Distribution v1.1 and dete
     await writeOciPackLayout(built, path.join(tmp, "layout"));
 
     const pushed = await pushOciPack(srcFactory, "oci://localhost:5000/my-org/cve-pack:v1.0");
-    assert.equal(pushed.layerCount, 2); // factory.yaml + gates/org-slsa-provenance.yaml
+    assert.equal(pushed.layerCount, 3); // factory.yaml + gates/org-slsa-provenance.yaml + holdout/verify.mjs
 
     const pulledDir = path.join(tmp, "pulled");
     const pulled = await pullOciPack("oci://localhost:5000/my-org/cve-pack:v1.0", pulledDir);
     assert.equal(pulled.digest, pushed.digest);
-    assert.deepEqual(pulled.extractedFiles, ["factory.yaml", "gates/org-slsa-provenance.yaml"]);
+    assert.deepEqual(pulled.extractedFiles, [
+      "factory.yaml",
+      "gates/org-slsa-provenance.yaml",
+      "holdout/verify.mjs",
+    ]);
     const yaml = await readFile(pulled.factoryPath, "utf8");
     assert.match(yaml, /cve-maintenance-factory/);
 

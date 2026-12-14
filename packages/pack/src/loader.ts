@@ -4,9 +4,11 @@ import { parse as parseYaml, stringify as stringifyYamlLib } from "yaml";
 import {
   FactoryManifestSchema,
   GateManifestSchema,
+  PluginManifestSchema,
   TaskSchema,
   type FactoryManifest,
   type GateManifest,
+  type PluginManifest,
   type Task,
 } from "@open-factory/spec";
 
@@ -54,6 +56,16 @@ export async function loadGatesFromDir(dirPath: string): Promise<GateManifest[]>
 
 export function stringifyYaml(doc: unknown): string {
   return stringifyYamlLib(doc, { lineWidth: 100, indent: 2 });
+}
+
+export function parsePluginYaml(yamlText: string): PluginManifest {
+  const raw = parseYaml(yamlText);
+  return PluginManifestSchema.parse(raw);
+}
+
+export async function loadPluginManifest(filePath: string): Promise<PluginManifest> {
+  const content = await readFile(filePath, "utf8");
+  return parsePluginYaml(content);
 }
 
 export async function loadTaskFile(filePath: string): Promise<Task> {

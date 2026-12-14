@@ -36,11 +36,16 @@ import {
   buildOciPackFromFile,
   compileToCanonicalIR,
   generateLockfile,
+  loadFactoryFile,
+  loadPluginManifest,
   loadTaskFile,
   pullOciPack,
+  pullOciPlugin,
   pushOciPack,
+  pushOciPlugin,
   readLockfile,
   resolveFactoryWithInheritance,
+  stringifyYaml,
   validateWorkflowGraph,
   verifyLockfile,
   verifyPackCosignSignature,
@@ -53,7 +58,7 @@ import { DockerSandboxDriver, LocalProcessSandboxDriver } from "@open-factory/sa
 import { FirecrackerSandboxDriver } from "@open-factory/sandbox-firecracker";
 import { TestcontainersVerifierDriver } from "@open-factory/verifier-testcontainers";
 import { SlackApprovalWorkerDriver } from "@open-factory/worker-slack-approval";
-import { loadDotEnv } from "./env.js";
+import { checkMissingEnvFromExample, loadDotEnv } from "./env.js";
 import {
   PromptCancelledError,
   askText,
@@ -62,7 +67,12 @@ import {
   railIntro,
   ui,
 } from "./prompts.js";
-import { runAddCommand, runDoctorCommand, runInitCommand } from "./scaffold.js";
+import {
+  runAddCommand,
+  runDoctorCommand,
+  runInitCommand,
+  sanitizeManifestForYaml,
+} from "./scaffold.js";
 import { startStudioServer } from "./studio.js";
 import { startWatchDaemon } from "./watch.js";
 
@@ -248,18 +258,58 @@ function createArtifactRouter(
 
 type LoadedExternalPlugins = Awaited<ReturnType<typeof loadExternalPlugins>>;
 
+function createPluginResolver(stateDir: string, authToken?: string) {
+  return async (cfg: ExternalPluginConfig, workspaceRoot: string) => {
+    const uses = cfg.uses;
+    if (!uses) {
+      throw new Error(`Plugin "${cfg.name}" missing 'uses' reference`);
+    }
+
+    let pluginDir: string;
+    if (uses.startsWith("oci://") || uses.startsWith("oci+http://")) {
+      const cacheKey = createHash("sha256").update(uses).digest("hex").slice(0, 16);
+      pluginDir = path.join(stateDir, "plugins", cacheKey);
+      await pullOciPlugin(uses, pluginDir, authToken);
+    } else {
+      pluginDir = path.resolve(workspaceRoot, uses);
+    }
+
+    const manifestPath = path.join(pluginDir, "plugin.yaml");
+    const manifest = await loadPluginManifest(manifestPath);
+    const missingEnv = manifest.spec.requiredEnv.filter(
+      (k) => !process.env[k] && !(cfg.env && cfg.env[k]),
+    );
+    if (missingEnv.length > 0) {
+      console.warn(
+        `${ui.yellow("!")} Plugin "${cfg.name}" requires env var(s): ${missingEnv.join(", ")} (set in .env or shell)`,
+      );
+    }
+    return {
+      command: manifest.spec.entrypoint,
+      cwd: pluginDir,
+    };
+  };
+}
+
 async function attachExternalPlugins(
   plugins: ControlPlanePlugins,
   gateBroker: GateBroker,
   pluginConfigs: ExternalPluginConfig[] | undefined,
   workspaceRoot: string,
+  stateDir?: string,
+  authToken?: string,
 ): Promise<LoadedExternalPlugins | undefined> {
   if (!pluginConfigs || pluginConfigs.length === 0) return undefined;
-  const ext = await loadExternalPlugins(pluginConfigs, workspaceRoot);
+  const resolver = stateDir ? createPluginResolver(stateDir, authToken) : undefined;
+  const ext = await loadExternalPlugins(pluginConfigs, workspaceRoot, resolver);
   for (const [k, v] of ext.sandboxes) plugins.sandboxes.set(k, v);
   for (const [k, v] of ext.workers) plugins.workers.set(k, v);
   for (const [k, v] of ext.verifiers) plugins.verifiers.set(k, v);
   for (const [k, v] of ext.publishers) plugins.publishers.set(k, v);
+  if (ext.channels.size > 0) {
+    if (!plugins.channels) plugins.channels = new Map();
+    for (const [k, v] of ext.channels) plugins.channels.set(k, v);
+  }
   for (const ev of ext.gates) gateBroker.registerEvaluator(ev);
   return ext;
 }
@@ -399,6 +449,9 @@ Usage:
   factory pack     build -f <factory.yaml> -o <outDir> [--version 0.1.0]
   factory pack     push  -f <factory.yaml> --to <oci://...> [--token <bearer>]
   factory pack     pull  <oci://...> [-o <destDir>] [--token <bearer>] [--verify-cosign] [--cosign-key <pub>]
+  factory plugin   push  <pluginDir> --to <oci://...> [--token <bearer>]
+  factory plugin   pull  <oci://...> [-o <destDir>] [--token <bearer>]
+  factory plugin   add   <oci://...|./pluginDir> [-f <factory.yaml>] [--token <bearer>]
 `);
 }
 
@@ -571,6 +624,8 @@ export async function runCli(argv: string[]): Promise<number> {
       gateBroker,
       ir.factory.config.plugins,
       baseDir,
+      stateDir,
+      authToken,
     );
     const engine = new WorkflowEngine({
       stateDir,
@@ -608,6 +663,93 @@ export async function runCli(argv: string[]): Promise<number> {
     await extRegistry?.closeAll().catch(() => undefined);
     engine.store.close();
     return 0;
+  }
+
+  if (command === "plugin") {
+    const sub = positionals[0];
+    if (sub === "push") {
+      const dirArg = positionals[1] ?? ".";
+      const toRef = typeof flags.to === "string" ? flags.to : positionals[2];
+      if (!toRef) {
+        console.error("Usage: factory plugin push <pluginDir> --to <oci://...>");
+        return 1;
+      }
+      const res = await pushOciPlugin(path.resolve(process.cwd(), dirArg), toRef, authToken);
+      console.log(`Pushed OCI Plugin to ${res.ref}`);
+      console.log(`  Digest: ${res.digest}`);
+      console.log(`  Layers: ${res.layerCount}`);
+      return 0;
+    }
+
+    if (sub === "pull") {
+      const ref = positionals[1];
+      if (!ref) {
+        console.error("Usage: factory plugin pull <oci://...> [-o <destDir>]");
+        return 1;
+      }
+      const destDir = path.resolve(
+        process.cwd(),
+        typeof flags.out === "string" ? flags.out : path.join(stateDir, "pulled-plugin"),
+      );
+      const res = await pullOciPlugin(ref, destDir, authToken);
+      const manifest = await loadPluginManifest(res.pluginManifestPath);
+      console.log(`Pulled OCI Plugin "${manifest.metadata.name}" (${res.digest})`);
+      console.log(`  Kind:   ${manifest.spec.kind}`);
+      console.log(`  Files:  ${res.extractedFiles.join(", ")}`);
+      if (manifest.spec.requiredEnv.length > 0) {
+        console.log(`  Env:    ${manifest.spec.requiredEnv.join(", ")}`);
+      }
+      return 0;
+    }
+
+    if (sub === "add") {
+      const ref = positionals[1];
+      if (!ref) {
+        console.error("Usage: factory plugin add <oci://...|./pluginDir> [-f <factory.yaml>]");
+        return 1;
+      }
+      const file = typeof flags.file === "string" ? flags.file : "factory.yaml";
+      const factoryPath = path.resolve(process.cwd(), file);
+      const baseDir = path.dirname(factoryPath);
+      const factory = await loadFactoryFile(factoryPath);
+
+      let pluginDir: string;
+      if (ref.startsWith("oci://") || ref.startsWith("oci+http://")) {
+        const cacheKey = createHash("sha256").update(ref).digest("hex").slice(0, 16);
+        pluginDir = path.join(stateDir, "plugins", cacheKey);
+        await pullOciPlugin(ref, pluginDir, authToken);
+      } else {
+        pluginDir = path.resolve(baseDir, ref);
+      }
+
+      const manifest = await loadPluginManifest(path.join(pluginDir, "plugin.yaml"));
+      const existing = factory.config.plugins ?? [];
+      const nextPlugins = [
+        ...existing.filter((p) => p.name !== manifest.metadata.name),
+        {
+          kind: manifest.spec.kind,
+          name: manifest.metadata.name,
+          transport: manifest.spec.transport,
+          uses: ref,
+        },
+      ];
+      factory.config.plugins = nextPlugins;
+
+      await writeFile(factoryPath, stringifyYaml(sanitizeManifestForYaml(factory)), "utf8");
+      const lock = await generateLockfile(factory, { baseDir });
+      await writeLockfile(path.join(baseDir, "factory.lock"), lock);
+
+      console.log(
+        `${glyph.ok} Added plugin "${manifest.metadata.name}" (${manifest.spec.kind}) -> ${path.relative(process.cwd(), factoryPath) || "factory.yaml"}`,
+      );
+      if (manifest.spec.requiredEnv.length > 0) {
+        console.log(`  Required env: ${manifest.spec.requiredEnv.join(", ")}`);
+      }
+      return 0;
+    }
+
+    console.error(`Unknown plugin subcommand: "${String(sub)}" (expected push, pull, or add)`);
+    return 1;
   }
 
   if (command === "pack") {
@@ -766,6 +908,14 @@ export async function runCli(argv: string[]): Promise<number> {
     );
     const baseDir = path.dirname(factoryPath);
     await loadDotEnv(baseDir);
+    if (ociPositional) {
+      const envCheck = await checkMissingEnvFromExample(baseDir);
+      if (envCheck.missing.length > 0) {
+        console.warn(
+          `${ui.yellow("!")} Pulled OCI pack declares env var(s) in .env.example that are not set: ${envCheck.missing.join(", ")}`,
+        );
+      }
+    }
     const gatesDir =
       typeof flags.gates === "string" ? path.resolve(process.cwd(), flags.gates) : undefined;
 
@@ -807,6 +957,8 @@ export async function runCli(argv: string[]): Promise<number> {
       gateBroker,
       ir.factory.config.plugins,
       baseDir,
+      stateDir,
+      authToken,
     );
     const engine = new WorkflowEngine({
       stateDir,
@@ -1003,6 +1155,8 @@ export async function runCli(argv: string[]): Promise<number> {
           gateBroker,
           existingRun.ir.factory.config.plugins,
           workspaceRoot,
+          stateDir,
+          authToken,
         );
       }
 
@@ -1078,6 +1232,8 @@ export async function runCli(argv: string[]): Promise<number> {
           gateBroker,
           existingRun.ir.factory.config.plugins,
           workspaceRoot,
+          stateDir,
+          authToken,
         );
       }
       const summary = await engine.replay(sourceRunId, fromStep, {

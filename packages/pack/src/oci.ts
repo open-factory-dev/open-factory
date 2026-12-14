@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readdir, readFile, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
 import type { Digest } from "@open-factory/spec";
@@ -12,11 +12,67 @@ export const OCI_MEDIA_TYPES = {
   IMAGE_MANIFEST: "application/vnd.oci.image.manifest.v1+json",
   PACK_ARTIFACT: "application/vnd.factory.pack.v1+json",
   PACK_CONFIG: "application/vnd.factory.pack.config.v1+json",
+  PLUGIN_ARTIFACT: "application/vnd.factory.plugin.v1+json",
   WORKFLOW_LAYER: "application/vnd.factory.workflow.v1+yaml",
   BLUEPRINT_LAYER: "application/vnd.factory.blueprint.v1+tar.gzip",
   GATES_LAYER: "application/vnd.factory.gates.v1+yaml",
   GATES_WASM_LAYER: "application/vnd.factory.gates.v1+wasm",
+  PROMPTS_LAYER: "application/vnd.factory.prompts.v1+markdown",
+  HOLDOUT_LAYER: "application/vnd.factory.holdout.v1+octet-stream",
+  ENV_SCHEMA_LAYER: "application/vnd.factory.env-schema.v1+text",
+  PLUGIN_MANIFEST_LAYER: "application/vnd.factory.plugin.manifest.v1+yaml",
+  PLUGIN_LAYER: "application/vnd.factory.plugin.v1+octet-stream",
 } as const;
+
+/**
+ * Strict exclusion guard so secrets, keys, and local runtime state are NEVER
+ * packed into or extracted from OCI packs.
+ */
+export function isForbiddenPackPath(relPath: string): boolean {
+  const normalized = relPath.replace(/\\/g, "/").replace(/^\/+/, "");
+  const segments = normalized.split("/");
+  const base = segments[segments.length - 1] ?? "";
+
+  if (segments.some((s) => s === ".git" || s === ".factory" || s === "node_modules" || s === "..")) {
+    return true;
+  }
+  if (base === ".env" || (base.startsWith(".env.") && base !== ".env.example")) {
+    return true;
+  }
+  if (/\.(pem|key|p12|pfx)$/i.test(base) || /^id_(rsa|ed25519|ecdsa)/.test(base)) {
+    return true;
+  }
+  return false;
+}
+
+async function collectDirFiles(absDir: string, relPrefix: string): Promise<Array<{ relPath: string; absPath: string; executable: boolean }>> {
+  const results: Array<{ relPath: string; absPath: string; executable: boolean }> = [];
+  if (!existsSync(absDir)) return results;
+
+  const walk = async (dir: string, prefix: string): Promise<void> => {
+    const entries = (await readdir(dir, { withFileTypes: true })).sort((a, b) =>
+      a.name.localeCompare(b.name),
+    );
+    for (const entry of entries) {
+      const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+      if (isForbiddenPackPath(rel)) continue;
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        await walk(full, rel);
+      } else if (entry.isFile()) {
+        const info = await stat(full);
+        results.push({
+          relPath: rel,
+          absPath: full,
+          executable: Boolean(info.mode & 0o111),
+        });
+      }
+    }
+  };
+
+  await walk(absDir, relPrefix);
+  return results;
+}
 
 export interface OciDescriptor {
   mediaType: string;
@@ -137,7 +193,9 @@ export function parseOciRef(ref: string): ParsedOciRef {
 }
 
 /**
- * Bundles a local factory directory (`factory.yaml` + optional `gates/*`) into an OCI v1.1 Pack.
+ * Bundles a local factory directory (`factory.yaml`, `gates/`, `prompts/`, `holdout/`,
+ * bundled `plugins/`, and `.env.example`) into an OCI v1.1 Pack while strictly excluding
+ * `.env`, `.factory/`, `.git/`, `node_modules/`, and private keys.
  */
 export async function buildOciPackFromFile(
   factoryFilePath: string,
@@ -149,26 +207,62 @@ export async function buildOciPackFromFile(
   const blobs = new Map<Digest, Buffer>();
   const layers: OciDescriptor[] = [];
 
-  const wfDesc = buildOciDescriptor(OCI_MEDIA_TYPES.WORKFLOW_LAYER, factoryBytes, {
-    "org.opencontainers.image.title": "factory.yaml",
-  });
-  layers.push(wfDesc);
-  blobs.set(wfDesc.digest, factoryBytes);
+  const addLayer = (
+    relPath: string,
+    bytes: Buffer,
+    mediaType: string,
+    executable = false,
+  ): void => {
+    if (isForbiddenPackPath(relPath)) return;
+    const desc = buildOciDescriptor(mediaType, bytes, {
+      "org.opencontainers.image.title": relPath,
+      ...(executable ? { "org.factory.executable": "true" } : {}),
+    });
+    layers.push(desc);
+    blobs.set(desc.digest, bytes);
+  };
 
-  const gatesDir = path.join(packDir, "gates");
-  if (existsSync(gatesDir)) {
-    const entries = (await readdir(gatesDir)).sort();
-    for (const file of entries) {
-      if (!file.endsWith(".yaml") && !file.endsWith(".yml") && !file.endsWith(".wasm")) continue;
-      const bytes = await readFile(path.join(gatesDir, file));
-      const mediaType = file.endsWith(".wasm")
-        ? OCI_MEDIA_TYPES.GATES_WASM_LAYER
-        : OCI_MEDIA_TYPES.GATES_LAYER;
-      const desc = buildOciDescriptor(mediaType, bytes, {
-        "org.opencontainers.image.title": `gates/${file}`,
-      });
-      layers.push(desc);
-      blobs.set(desc.digest, bytes);
+  addLayer("factory.yaml", factoryBytes, OCI_MEDIA_TYPES.WORKFLOW_LAYER);
+
+  // Include .env.example (required env var contract, never real .env secrets)
+  const envExamplePath = path.join(packDir, ".env.example");
+  if (existsSync(envExamplePath)) {
+    addLayer(".env.example", await readFile(envExamplePath), OCI_MEDIA_TYPES.ENV_SCHEMA_LAYER);
+  }
+
+  // Pack gates/, prompts/, holdout*/ and bundled plugins/
+  const topEntries = (await readdir(packDir, { withFileTypes: true })).sort((a, b) =>
+    a.name.localeCompare(b.name),
+  );
+  for (const entry of topEntries) {
+    if (!entry.isDirectory()) continue;
+    const name = entry.name;
+    if (name === "gates") {
+      for (const f of await collectDirFiles(path.join(packDir, "gates"), "gates")) {
+        if (!f.relPath.endsWith(".yaml") && !f.relPath.endsWith(".yml") && !f.relPath.endsWith(".wasm")) {
+          continue;
+        }
+        const mediaType = f.relPath.endsWith(".wasm")
+          ? OCI_MEDIA_TYPES.GATES_WASM_LAYER
+          : OCI_MEDIA_TYPES.GATES_LAYER;
+        addLayer(f.relPath, await readFile(f.absPath), mediaType, f.executable);
+      }
+    } else if (name === "prompts") {
+      for (const f of await collectDirFiles(path.join(packDir, "prompts"), "prompts")) {
+        addLayer(f.relPath, await readFile(f.absPath), OCI_MEDIA_TYPES.PROMPTS_LAYER, f.executable);
+      }
+    } else if (name === "holdout" || name.startsWith("holdout-")) {
+      for (const f of await collectDirFiles(path.join(packDir, name), name)) {
+        addLayer(f.relPath, await readFile(f.absPath), OCI_MEDIA_TYPES.HOLDOUT_LAYER, f.executable);
+      }
+    } else if (name === "plugins") {
+      for (const f of await collectDirFiles(path.join(packDir, "plugins"), "plugins")) {
+        const mediaType =
+          path.basename(f.relPath) === "plugin.yaml" || path.basename(f.relPath) === "plugin.yml"
+            ? OCI_MEDIA_TYPES.PLUGIN_MANIFEST_LAYER
+            : OCI_MEDIA_TYPES.PLUGIN_LAYER;
+        addLayer(f.relPath, await readFile(f.absPath), mediaType, f.executable);
+      }
     }
   }
 
@@ -189,6 +283,119 @@ export async function buildOciPackFromFile(
     configBytes,
     blobs,
   };
+}
+
+/**
+ * Bundles a standalone plugin directory (containing `plugin.yaml` + scripts/binaries)
+ * into an OCI v1.1 Plugin Pack.
+ */
+export async function buildOciPluginPack(
+  pluginDir: string,
+  version = "0.1.0",
+): Promise<BuiltOciPack> {
+  const absDir = path.resolve(pluginDir);
+  const manifestPath = path.join(absDir, "plugin.yaml");
+  if (!existsSync(manifestPath)) {
+    throw new Error(`Plugin directory "${absDir}" must contain a plugin.yaml manifest`);
+  }
+
+  const blobs = new Map<Digest, Buffer>();
+  const layers: OciDescriptor[] = [];
+  for (const f of await collectDirFiles(absDir, "")) {
+    const bytes = await readFile(f.absPath);
+    const mediaType =
+      f.relPath === "plugin.yaml"
+        ? OCI_MEDIA_TYPES.PLUGIN_MANIFEST_LAYER
+        : OCI_MEDIA_TYPES.PLUGIN_LAYER;
+    const desc = buildOciDescriptor(mediaType, bytes, {
+      "org.opencontainers.image.title": f.relPath,
+      ...(f.executable ? { "org.factory.executable": "true" } : {}),
+    });
+    layers.push(desc);
+    blobs.set(desc.digest, bytes);
+  }
+
+  const configBytes = Buffer.from(
+    JSON.stringify({
+      name: path.basename(absDir),
+      version,
+      kind: "plugin",
+      created: new Date().toISOString(),
+    }),
+    "utf8",
+  );
+  const manifest: OciPackManifest = {
+    schemaVersion: 2,
+    mediaType: OCI_MEDIA_TYPES.IMAGE_MANIFEST,
+    artifactType: OCI_MEDIA_TYPES.PACK_ARTIFACT,
+    config: buildOciDescriptor(OCI_MEDIA_TYPES.PACK_CONFIG, configBytes),
+    layers,
+    annotations: { "org.factory.artifactKind": "plugin" },
+  };
+  blobs.set(manifest.config.digest, configBytes);
+
+  const manifestBytes = Buffer.from(JSON.stringify(manifest, null, 2), "utf8");
+  const manifestDigest = sha256Digest(manifestBytes);
+
+  return { manifest, manifestBytes, manifestDigest, configBytes, blobs };
+}
+
+/**
+ * Pushes a standalone OCI Plugin Pack (`plugin.yaml` + executable/scripts) to an OCI v1.1 registry.
+ */
+export async function pushOciPlugin(
+  pluginDir: string,
+  ociRef: string,
+  authToken?: string,
+): Promise<{ digest: Digest; layerCount: number; ref: string }> {
+  const { scheme, registry, repository, reference } = parseOciRef(ociRef);
+  const baseUrl = `${scheme}://${registry}`;
+  const pack = await buildOciPluginPack(pluginDir, reference);
+
+  for (const [digest, bytes] of pack.blobs.entries()) {
+    await uploadOciBlob(baseUrl, repository, digest, bytes, authToken);
+  }
+
+  const putManifestRes = await fetch(
+    `${baseUrl}/v2/${repository}/manifests/${reference}`,
+    {
+      method: "PUT",
+      headers: {
+        ...authHeaders(authToken),
+        "Content-Type": OCI_MEDIA_TYPES.IMAGE_MANIFEST,
+      },
+      body: new Uint8Array(pack.manifestBytes),
+    },
+  );
+  if (!putManifestRes.ok) {
+    const errText = await putManifestRes.text();
+    throw new Error(`OCI plugin manifest PUT failed (${putManifestRes.status}): ${errText}`);
+  }
+
+  const serverDigest = putManifestRes.headers.get("docker-content-digest");
+  const digest =
+    serverDigest && serverDigest.startsWith("sha256:")
+      ? (serverDigest as Digest)
+      : pack.manifestDigest;
+
+  return { digest, layerCount: pack.manifest.layers.length, ref: ociRef };
+}
+
+/**
+ * Pulls a standalone OCI Plugin Pack from an OCI v1.1 registry, verifies every layer's
+ * sha256 digest fail-closed, extracts it into `destDir`, and restores executable bits.
+ */
+export async function pullOciPlugin(
+  ociRef: string,
+  destDir: string,
+  authToken?: string,
+): Promise<{ digest: Digest; pluginManifestPath: string; extractedFiles: string[] }> {
+  const { digest, extractedFiles } = await pullOciLayers(ociRef, destDir, authToken);
+  const pluginManifestPath = path.join(destDir, "plugin.yaml");
+  if (!existsSync(pluginManifestPath)) {
+    throw new Error(`Pulled OCI Plugin "${ociRef}" did not contain a plugin.yaml layer`);
+  }
+  return { digest, pluginManifestPath, extractedFiles };
 }
 
 /**
@@ -349,15 +556,11 @@ export async function pushOciPack(
   };
 }
 
-/**
- * Pulls an OCI Factory Pack from an OCI Distribution v1.1 registry, verifies every layer's
- * sha256 digest fail-closed, and extracts `factory.yaml` + `gates/*` into `destDir`.
- */
-export async function pullOciPack(
+async function pullOciLayers(
   ociRef: string,
   destDir: string,
   authToken?: string,
-): Promise<{ digest: Digest; factoryPath: string; extractedFiles: string[] }> {
+): Promise<{ digest: Digest; extractedFiles: string[] }> {
   const { scheme, registry, repository, reference } = parseOciRef(ociRef);
   const baseUrl = `${scheme}://${registry}`;
 
@@ -404,13 +607,33 @@ export async function pullOciPack(
     const rawTitle =
       layer.annotations?.["org.opencontainers.image.title"] ??
       (layer.mediaType === OCI_MEDIA_TYPES.WORKFLOW_LAYER ? "factory.yaml" : `layer-${layer.digest.slice(7, 15)}`);
-    // Prevent path traversal in malicious pack annotations
+    // Prevent path traversal and forbidden secret files in malicious pack annotations
     const safeRel = path.normalize(rawTitle).replace(/^(\.\.(\/|\\|$))+/, "");
+    if (isForbiddenPackPath(safeRel)) {
+      throw new Error(`Refusing to extract forbidden path "${safeRel}" from OCI pack "${ociRef}"`);
+    }
     const targetPath = path.join(destDir, safeRel);
     await mkdir(path.dirname(targetPath), { recursive: true });
     await writeFile(targetPath, blobBytes);
+    if (layer.annotations?.["org.factory.executable"] === "true") {
+      await chmod(targetPath, 0o755);
+    }
     extractedFiles.push(safeRel);
   }
+
+  return { digest: actualManifestDigest, extractedFiles };
+}
+
+/**
+ * Pulls an OCI Factory Pack from an OCI Distribution v1.1 registry, verifies every layer's
+ * sha256 digest fail-closed, and extracts all factory assets into `destDir`.
+ */
+export async function pullOciPack(
+  ociRef: string,
+  destDir: string,
+  authToken?: string,
+): Promise<{ digest: Digest; factoryPath: string; extractedFiles: string[] }> {
+  const { digest, extractedFiles } = await pullOciLayers(ociRef, destDir, authToken);
 
   const factoryPath = path.join(destDir, "factory.yaml");
   if (!existsSync(factoryPath)) {
@@ -418,7 +641,7 @@ export async function pullOciPack(
   }
 
   return {
-    digest: actualManifestDigest,
+    digest,
     factoryPath,
     extractedFiles,
   };

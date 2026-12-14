@@ -10,6 +10,8 @@ import {
   type ExternalPluginConfig,
   type GateDecision,
   type GateEvaluator,
+  type HumanApprovalPrompt,
+  type HumanChannel,
   type PluginHandshake,
   type ProvisionVerifierRequest,
   type PublisherDriver,
@@ -165,33 +167,68 @@ export interface LoadedExternalPlugins {
   verifiers: Map<string, VerifierDriver>;
   gates: GateEvaluator[];
   publishers: Map<string, PublisherDriver>;
+  channels: Map<string, HumanChannel>;
   closeAll: () => Promise<void>;
 }
 
+export type ExternalPluginResolver = (
+  cfg: ExternalPluginConfig,
+  workspaceRoot: string,
+) => Promise<{ command: string[]; cwd?: string; env?: Record<string, string> }>;
+
 /**
  * Spawns and handshakes all out-of-process JSON-RPC SPI plugins declared under `config.plugins`.
+ * Supports direct `command: [...]` plugins as well as OCI / local `uses:` plugins via `resolvePlugin`.
  */
 export async function loadExternalPlugins(
   configs: ExternalPluginConfig[],
   workspaceRoot = process.cwd(),
+  resolvePlugin?: ExternalPluginResolver,
 ): Promise<LoadedExternalPlugins> {
   const sandboxes = new Map<string, SandboxDriver>();
   const workers = new Map<string, WorkerDriver>();
   const verifiers = new Map<string, VerifierDriver>();
   const gates: GateEvaluator[] = [];
   const publishers = new Map<string, PublisherDriver>();
+  const channels = new Map<string, HumanChannel>();
   const clients: StdioJsonRpcClient[] = [];
 
   try {
     for (const cfg of configs) {
-      const resolvedCmd = cfg.command.map((part, idx) =>
+      let command: string[];
+      let pluginCwd = workspaceRoot;
+      let extraEnv: Record<string, string> | undefined;
+
+      if (cfg.uses && !cfg.command) {
+        if (!resolvePlugin) {
+          throw new SpiError(
+            "FATAL_CONTRACT",
+            "PLUGIN_RESOLVER_MISSING",
+            `Plugin "${cfg.name}" declares uses="${cfg.uses}", but no plugin resolver is configured`,
+          );
+        }
+        const resolved = await resolvePlugin(cfg, workspaceRoot);
+        command = resolved.command;
+        if (resolved.cwd) pluginCwd = resolved.cwd;
+        extraEnv = resolved.env;
+      } else if (cfg.command && cfg.command.length > 0) {
+        command = cfg.command;
+      } else {
+        throw new SpiError(
+          "FATAL_CONTRACT",
+          "PLUGIN_COMMAND_MISSING",
+          `Plugin "${cfg.name}" must specify either 'command' or 'uses'`,
+        );
+      }
+
+      const resolvedCmd = command.map((part, idx) =>
         idx === 0 && (part.startsWith("./") || part.startsWith("../"))
-          ? path.resolve(workspaceRoot, part)
+          ? path.resolve(pluginCwd, part)
           : part,
       );
       const client = new StdioJsonRpcClient(resolvedCmd, {
-        cwd: workspaceRoot,
-        env: cfg.env,
+        cwd: pluginCwd,
+        env: { ...extraEnv, ...cfg.env },
       });
       clients.push(client);
 
@@ -290,6 +327,12 @@ export async function loadExternalPlugins(
               }
             : {}),
         });
+      } else if (cfg.kind === "channel") {
+        channels.set(cfg.name, {
+          handshake,
+          present: (req: HumanApprovalPrompt) =>
+            client.call<{ externalId?: string } | void>("channel.present", req),
+        });
       }
     }
   } catch (err) {
@@ -303,6 +346,7 @@ export async function loadExternalPlugins(
     verifiers,
     gates,
     publishers,
+    channels,
     closeAll: async () => {
       await Promise.all(clients.map((c) => c.close()));
     },

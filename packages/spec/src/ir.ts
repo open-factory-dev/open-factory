@@ -89,13 +89,51 @@ export const HooksConfigSchema = z.object({
 });
 export type HooksConfig = z.infer<typeof HooksConfigSchema>;
 
-export const ExternalPluginConfigSchema = z.object({
-  kind: z.enum(["sandbox", "worker", "verifier", "gate", "publisher"]),
-  name: z.string().min(1),
-  transport: z.enum(["stdio-jsonrpc"]).default("stdio-jsonrpc"),
-  command: z.array(z.string().min(1)).min(1),
-  env: z.record(z.string()).optional(),
+export const PluginKindSchema = z.enum([
+  "sandbox",
+  "worker",
+  "verifier",
+  "gate",
+  "publisher",
+  "channel",
+]);
+export type PluginKind = z.infer<typeof PluginKindSchema>;
+
+/**
+ * Declarative `plugin.yaml` manifest for installable OCI or local plugins (v0.7).
+ */
+export const PluginManifestSchema = z.object({
+  apiVersion: z.literal(API_VERSION).default(API_VERSION),
+  kind: z.literal("Plugin").default("Plugin"),
+  metadata: z.object({
+    name: z.string().min(1),
+    version: z.string().default("0.1.0"),
+    description: z.string().optional(),
+  }),
+  spec: z.object({
+    kind: PluginKindSchema,
+    spiVersion: z.string().default("v1alpha1"),
+    transport: z.enum(["stdio-jsonrpc"]).default("stdio-jsonrpc"),
+    entrypoint: z.array(z.string().min(1)).min(1),
+    requiredEnv: z.array(z.string().min(1)).default([]),
+    optionalEnv: z.array(z.string().min(1)).default([]),
+    configSchema: z.record(z.unknown()).optional(),
+  }),
 });
+export type PluginManifest = z.infer<typeof PluginManifestSchema>;
+
+export const ExternalPluginConfigSchema = z
+  .object({
+    kind: PluginKindSchema,
+    name: z.string().min(1),
+    transport: z.enum(["stdio-jsonrpc"]).default("stdio-jsonrpc"),
+    command: z.array(z.string().min(1)).min(1).optional(),
+    uses: z.string().min(1).optional(),
+    env: z.record(z.string()).optional(),
+  })
+  .refine((p) => Boolean((p.command && p.command.length > 0) || p.uses), {
+    message: "Plugin must specify either 'command' or 'uses' (oci://... or local plugin directory)",
+  });
 export type ExternalPluginConfig = z.infer<typeof ExternalPluginConfigSchema>;
 
 export const FailureLoopSchema = z.object({

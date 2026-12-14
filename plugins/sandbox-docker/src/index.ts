@@ -1,8 +1,11 @@
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
 import { mkdir, rm } from "node:fs/promises";
+import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   SPI_VERSION,
   SpiError,
@@ -312,6 +315,19 @@ export class LocalProcessSandboxDriver implements SandboxDriver {
         }
         return { cmd: resolved, args: [] };
       }
+      // Resolve bundled coding-agent CLI regardless of user's cwd (works for global / npx installs)
+      if (req.workerRef === "open-factory-coding-agent") {
+        try {
+          const reqFromHere = createRequire(import.meta.url);
+          const pkgEntry = reqFromHere.resolve("@open-factory/worker-coding-agent");
+          const binPath = path.join(path.dirname(pkgEntry), "bin.js");
+          if (existsSync(binPath)) {
+            return { cmd: process.execPath, args: [binPath] };
+          }
+        } catch {
+          // Fall back to PATH resolution below
+        }
+      }
       return { cmd: req.workerRef, args: [] };
     };
 
@@ -371,9 +387,18 @@ export class LocalProcessSandboxDriver implements SandboxDriver {
       }
     }
 
+    const pkgRootBin = path.resolve(
+      path.dirname(fileURLToPath(import.meta.url)),
+      "..",
+      "..",
+      "..",
+      "node_modules",
+      ".bin",
+    );
     const localBins = [
       path.join(process.cwd(), "node_modules", ".bin"),
       path.join(this.workspaceRoot, "node_modules", ".bin"),
+      ...(existsSync(pkgRootBin) ? [pkgRootBin] : []),
     ].join(path.delimiter);
     const effectivePath = process.env.PATH ? `${localBins}${path.delimiter}${process.env.PATH}` : localBins;
 

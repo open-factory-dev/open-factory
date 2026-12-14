@@ -65,6 +65,11 @@ export function collectLockableRefs(factory: FactoryManifest): Record<string, st
   for (const [name, sbx] of Object.entries(factory.config.sandboxes)) {
     refs[`sandbox:${name}`] = sbx.image;
   }
+  for (const plugin of factory.config.plugins ?? []) {
+    if (plugin.uses) {
+      refs[`plugin:${plugin.name}`] = plugin.uses;
+    }
+  }
   for (const step of factory.config.workflow.steps) {
     if (step.kind === "work") {
       refs[`worker:${step.id}`] = step.worker;
