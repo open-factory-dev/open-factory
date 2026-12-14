@@ -913,7 +913,7 @@ config:
     }
   });
 
-  it("factory serve exposes Bearer-protected REST API, OTLP traces, dashboard HTML, and resume endpoint", async () => {
+  it("factory serve exposes headless Bearer-protected REST API, OTLP traces, and resume endpoint", async () => {
     const tmpDir = await mkdtemp(path.join(os.tmpdir(), "of-v10-serve-"));
     const mockSandbox: SandboxDriver = {
       handshake: { spiVersion: SPI_VERSION, name: "mock", capabilities: [] },
@@ -979,9 +979,11 @@ config:
     });
 
     try {
-      const dash = await fetch(`${srv.url}/`);
-      assert.equal(dash.status, 200);
-      assert.ok((await dash.text()).includes("Open Factory Control Plane"));
+      const rootRes = await fetch(`${srv.url}/`);
+      assert.equal(rootRes.status, 200);
+      const rootJson = (await rootRes.json()) as { service: string; endpoints: string[] };
+      assert.equal(rootJson.service, "open-factory");
+      assert.ok(rootJson.endpoints.includes("POST /api/runs"));
 
       // Unauthenticated POST rejected fail-closed with 401
       const unauth = await fetch(`${srv.url}/api/runs`, {
