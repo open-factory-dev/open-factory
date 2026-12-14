@@ -7,6 +7,7 @@ import { promisify } from "node:util";
 import {
   SPI_VERSION,
   TaskSchema,
+  type ArtifactRef,
   type ExternalPluginConfig,
   type SandboxDriver,
   type Task,
@@ -22,10 +23,12 @@ import {
   LocalArtifactRouter,
   S3ArtifactRouter,
   WorkflowEngine,
+  isRemoteGitUrl,
   loadExternalPlugins,
   type ArtifactRouter,
   type ControlPlanePlugins,
   type EngineEvent,
+  type RunRecord,
   type SubFactoryResolver,
 } from "@open-factory/core";
 import { OpaWasmGateEvaluator } from "@open-factory/gate-opa-wasm";
@@ -51,6 +54,7 @@ import { FirecrackerSandboxDriver } from "@open-factory/sandbox-firecracker";
 import { TestcontainersVerifierDriver } from "@open-factory/verifier-testcontainers";
 import { SlackApprovalWorkerDriver } from "@open-factory/worker-slack-approval";
 import { loadDotEnv } from "./env.js";
+import { glyph, ui } from "./prompts.js";
 import { runAddCommand, runDoctorCommand, runInitCommand } from "./scaffold.js";
 import { startStudioServer } from "./studio.js";
 import { startWatchDaemon } from "./watch.js";
@@ -253,7 +257,117 @@ async function attachExternalPlugins(
   return ext;
 }
 
+function resolveRepoArg(raw: unknown): string | undefined {
+  if (typeof raw !== "string" || raw.trim().length === 0) return undefined;
+  const trimmed = raw.trim();
+  return isRemoteGitUrl(trimmed) ? trimmed : path.resolve(process.cwd(), trimmed);
+}
+
+async function printAwaitingHumanGuide(params: {
+  run: RunRecord;
+  artifacts: Record<string, ArtifactRef>;
+  cas: ArtifactRouter;
+  stateDir: string;
+}): Promise<void> {
+  const { run, artifacts, cas, stateDir } = params;
+  if (!run.resumeToken) return;
+
+  const pausedStep = run.ir.factory.config.workflow.steps.find((s) => s.id === run.currentStepId);
+  const promptText = pausedStep && pausedStep.kind === "approve" ? pausedStep.prompt : undefined;
+  const loopTo = pausedStep && pausedStep.kind === "approve" ? pausedStep.onReject?.loopTo : undefined;
+
+  // Collect unique reviewable artifacts (prioritizing inputs of the paused approve step, skipping task/repo)
+  const seenDigests = new Set<string>();
+  const reviewArtifacts: ArtifactRef[] = [];
+  const preferredKeys =
+    pausedStep && pausedStep.kind === "approve"
+      ? pausedStep.inputs.filter((k) => k !== "task" && k !== "repo")
+      : [];
+  const orderedRefs: ArtifactRef[] = [
+    ...preferredKeys.map((k) => artifacts[k]).filter((r): r is ArtifactRef => Boolean(r)),
+    ...Object.entries(artifacts)
+      .filter(([k]) => k !== "task" && k !== "repo")
+      .map(([, r]) => r),
+  ];
+
+  for (const ref of orderedRefs) {
+    if (seenDigests.has(ref.digest)) continue;
+    if (ref.name === "task.json" || ref.name === "repo.bundle") continue;
+    seenDigests.add(ref.digest);
+    reviewArtifacts.push(ref);
+  }
+
+  const cliPrefix = process.env.npm_lifecycle_event ? "npm run factory --" : "factory";
+  const defaultStateDir = path.resolve(process.cwd(), ".factory");
+  const stateArg =
+    path.resolve(stateDir) !== defaultStateDir
+      ? ` --state-dir ${path.relative(process.cwd(), stateDir) || stateDir}`
+      : "";
+  const baseResume = `${cliPrefix} resume ${run.id} --token ${run.resumeToken}${stateArg}`;
+
+  console.log("");
+  console.log(
+    `${glyph.railTop}  ${ui.bold(`Paused for approval · step "${run.currentStepId ?? "approve"}"`)}`,
+  );
+  if (promptText) {
+    console.log(`${glyph.rail}  ${ui.dim("Prompt:")} ${promptText}`);
+  }
+
+  for (const ref of reviewArtifacts) {
+    const localPath = cas.resolveLocalPath(ref);
+    const relPath = path.relative(process.cwd(), localPath) || localPath;
+    console.log(`${glyph.rail}`);
+    console.log(`${glyph.rail}  ${ui.bold(`Review ${ref.name}`)}  ${ui.dim(relPath)}`);
+
+    if (existsSync(localPath)) {
+      try {
+        const raw = await readFile(localPath, "utf8");
+        const lines = raw.trimEnd().split(/\r?\n/);
+        const maxPreview = 24;
+        const previewLines = lines.slice(0, maxPreview);
+        console.log(`${glyph.rail}  ${ui.dim("─".repeat(56))}`);
+        for (const l of previewLines) {
+          console.log(`${glyph.rail}  ${l}`);
+        }
+        if (lines.length > maxPreview) {
+          console.log(
+            `${glyph.rail}  ${ui.dim(`… (${lines.length - maxPreview} more lines — open ${relPath})`)}`,
+          );
+        }
+        console.log(`${glyph.rail}  ${ui.dim("─".repeat(56))}`);
+      } catch {
+        // binary or unreadable artifact; path above is enough
+      }
+    }
+  }
+
+  console.log(`${glyph.rail}`);
+  console.log(`${glyph.rail}  ${ui.bold("What to do next:")}`);
+  console.log(`${glyph.rail}    ${ui.green("Approve")}   ${ui.cyan(`${baseResume} --approve`)}`);
+  console.log(
+    `${glyph.rail}    ${ui.green("Answer")}    ${ui.cyan(`${baseResume} --approve --answer "<your answers>"`)}`,
+  );
+  if (loopTo) {
+    console.log(
+      `${glyph.rail}    ${ui.yellow("Revise")}    ${ui.cyan(`${baseResume} --revise "<feedback>"`)}  ${ui.dim(`(loops back to "${loopTo}")`)}`,
+    );
+  }
+  console.log(`${glyph.rail}    ${ui.red("Reject")}    ${ui.cyan(`${baseResume} --reject`)}`);
+  console.log(`${glyph.railEnd}`);
+}
+
 function printEvent(ev: EngineEvent): void {
+  if (ev.type === "step:log") {
+    const cleaned = ev.message.replace(/^\[(stdout|stderr)\]\s*/, "");
+    const isErr = ev.message.startsWith("[stderr]");
+    const stepTag = ev.stepId ? `${ev.stepId}` : "step";
+    const color = Boolean(process.stdout.isTTY && !process.env.NO_COLOR);
+    const rail = color ? "\x1b[2m│\x1b[0m" : "│";
+    const tag = color ? `\x1b[2m[${stepTag}]\x1b[0m` : `[${stepTag}]`;
+    const body = isErr && color ? `\x1b[31m${cleaned}\x1b[0m` : cleaned;
+    console.log(`  ${rail} ${tag} ${body}`);
+    return;
+  }
   const prefix = ev.stepId ? `[${ev.runId} | ${ev.stepId}]` : `[${ev.runId}]`;
   console.log(`${prefix} ${ev.message}`);
 }
@@ -308,11 +422,17 @@ export async function resolveTaskFromFlags(
   if (typeof flags.issue === "string") {
     const issueNum = flags.issue.replace(/^#/, "");
     const ghArgs = ["issue", "view", issueNum, "--json", "number,title,body,url,labels"];
+    const ghRepoFromUrl =
+      repoPath && isRemoteGitUrl(repoPath)
+        ? repoPath.match(/github\.com[:/]([^/]+\/[^/.]+)(?:\.git)?\/?$/i)?.[1]
+        : undefined;
     if (typeof flags["gh-repo"] === "string") {
       ghArgs.push("--repo", flags["gh-repo"]);
+    } else if (ghRepoFromUrl) {
+      ghArgs.push("--repo", ghRepoFromUrl);
     }
     const { stdout } = await execFileAsync("gh", ghArgs, {
-      cwd: repoPath ?? process.cwd(),
+      cwd: repoPath && !isRemoteGitUrl(repoPath) ? repoPath : process.cwd(),
     });
     const issue = JSON.parse(stdout) as {
       number: number;
@@ -370,8 +490,7 @@ export async function runCli(argv: string[]): Promise<number> {
   if (command === "studio") {
     const file = typeof flags.file === "string" ? flags.file : "factory.yaml";
     const factoryPath = path.resolve(process.cwd(), file);
-    const repoPath =
-      typeof flags.repo === "string" ? path.resolve(process.cwd(), flags.repo) : undefined;
+    const repoPath = resolveRepoArg(flags.repo);
     const port = typeof flags.port === "string" ? Number.parseInt(flags.port, 10) : 4321;
 
     const studio = await startStudioServer({
@@ -419,8 +538,7 @@ export async function runCli(argv: string[]): Promise<number> {
     const factoryPath = path.resolve(process.cwd(), file);
     const baseDir = path.dirname(factoryPath);
     await loadDotEnv(baseDir);
-    const repoPath =
-      typeof flags.repo === "string" ? path.resolve(process.cwd(), flags.repo) : undefined;
+    const repoPath = resolveRepoArg(flags.repo);
     const gatesDir =
       typeof flags.gates === "string" ? path.resolve(process.cwd(), flags.gates) : undefined;
 
@@ -619,8 +737,7 @@ export async function runCli(argv: string[]): Promise<number> {
         ? positionals[0]
         : undefined;
     const rawFile = ociPositional ?? (typeof flags.file === "string" ? flags.file : "factory.yaml");
-    const repoPath =
-      typeof flags.repo === "string" ? path.resolve(process.cwd(), flags.repo) : undefined;
+    const repoPath = resolveRepoArg(flags.repo);
 
     let task: Task;
     try {
@@ -705,9 +822,12 @@ export async function runCli(argv: string[]): Promise<number> {
         `  Cost (USD):          $${summary.run.totalCostUsd.toFixed(4)} (${meteredByProxy ? "control-plane-proxy" : "advisory"})`,
       );
       if (summary.run.status === "AWAITING_HUMAN" && summary.run.resumeToken) {
-        console.log(
-          `  Resume Command:      factory resume ${summary.run.id} --token ${summary.run.resumeToken} --approve`,
-        );
+        await printAwaitingHumanGuide({
+          run: summary.run,
+          artifacts: summary.artifacts,
+          cas: engine.cas,
+          stateDir,
+        });
       }
       for (const pub of summary.publications) {
         console.log(`  Published (${pub.publisherName}): ${pub.url ?? pub.publishId}`);
@@ -789,9 +909,12 @@ export async function runCli(argv: string[]): Promise<number> {
       console.log(`\nResumed Run ${summary.run.id}: ${summary.run.status}`);
       console.log(`  Gate Verdict:        ${summary.gateVerdict}`);
       if (summary.run.status === "AWAITING_HUMAN" && summary.run.resumeToken) {
-        console.log(
-          `  Resume Command:      factory resume ${summary.run.id} --token ${summary.run.resumeToken} --approve`,
-        );
+        await printAwaitingHumanGuide({
+          run: summary.run,
+          artifacts: summary.artifacts,
+          cas: engine.cas,
+          stateDir,
+        });
       }
       for (const pub of summary.publications) {
         console.log(`  Published (${pub.publisherName}): ${pub.url ?? pub.publishId}`);
@@ -887,11 +1010,24 @@ export async function runCli(argv: string[]): Promise<number> {
         console.log(`Resume:   --token ${run.resumeToken}`);
       }
       console.log(`Cost USD: $${run.totalCostUsd.toFixed(4)} (advisory)`);
+      const cas = createArtifactRouter(stateDir, flags);
+      const collectedArtifacts: Record<string, ArtifactRef> = {};
       console.log(`\nSteps (${steps.length}):`);
       for (const s of steps) {
+        const uniqueOuts = new Map<string, ArtifactRef>();
+        for (const [k, ref] of Object.entries(s.outputs)) {
+          collectedArtifacts[`${s.stepId}.${k}`] = ref;
+          collectedArtifacts[k] = ref;
+          if (!uniqueOuts.has(ref.digest)) uniqueOuts.set(ref.digest, ref);
+        }
         console.log(
-          `  - ${s.stepId} [${s.stepKind}] iter=${s.iteration} status=${s.status} outputs=${Object.keys(s.outputs).length}`,
+          `  - ${s.stepId} [${s.stepKind}] iter=${s.iteration} status=${s.status} outputs=${uniqueOuts.size}`,
         );
+        for (const ref of uniqueOuts.values()) {
+          const localPath = cas.resolveLocalPath(ref);
+          const relPath = path.relative(process.cwd(), localPath) || localPath;
+          console.log(`      ${ref.name} -> ${relPath}`);
+        }
       }
       console.log(
         `\nLedger: SLSA L${ledgerView.slsaBuildLevel} | ${ledgerView.verifiedSignerCount}/${attestations.length} verified Ed25519 attestations`,
@@ -911,6 +1047,14 @@ export async function runCli(argv: string[]): Promise<number> {
         for (const p of pubs) {
           console.log(`  - ${p.publisherName}: ${p.result.url ?? p.result.publishId}`);
         }
+      }
+      if (run.status === "AWAITING_HUMAN" && run.resumeToken) {
+        await printAwaitingHumanGuide({
+          run,
+          artifacts: collectedArtifacts,
+          cas,
+          stateDir,
+        });
       }
       if (typeof flags["export-sigstore"] === "string") {
         const exportDir = path.resolve(process.cwd(), flags["export-sigstore"]);

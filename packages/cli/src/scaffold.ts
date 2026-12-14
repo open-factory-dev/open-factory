@@ -638,12 +638,12 @@ export async function runInitCommand(
     const agent: CodingAgentChoice = nonInteractive
       ? (agentFlag ?? detected.agent)
       : (agentFlag ??
-        (await askInline<CodingAgentChoice>(
-          "Agent",
+        (await askVertical<CodingAgentChoice>(
+          "Coding agent",
           [
-            { value: "claude", label: "claude" },
-            { value: "codex", label: "codex" },
-            { value: "gemini", label: "gemini" },
+            { value: "claude", label: "claude", hint: "Claude Code CLI (`claude -p`)" },
+            { value: "codex", label: "codex", hint: "OpenAI Codex CLI (`codex exec`)" },
+            { value: "gemini", label: "gemini", hint: "Google Gemini CLI (`gemini -p`)" },
           ],
           detected.agent === "codex" ? 1 : detected.agent === "gemini" ? 2 : 0,
         )));
@@ -653,7 +653,7 @@ export async function runInitCommand(
     const sandboxDriver: SandboxDriverChoice = nonInteractive
       ? (sandboxFlag ?? "local")
       : (sandboxFlag ??
-        (await askInline<SandboxDriverChoice>("Sandbox", [
+        (await askVertical<SandboxDriverChoice>("Sandbox isolation", [
           { value: "local", label: "local", hint: "fast local CLI execution" },
           { value: "docker", label: "docker", hint: "hermetic --network=none container (SLSA L3)" },
           { value: "firecracker", label: "firecracker", hint: "Linux KVM microVM with snapshots" },
@@ -673,7 +673,7 @@ export async function runInitCommand(
           ? true
           : hasApiKeyForAgent;
     if (!nonInteractive && typeof flags["max-cost"] !== "string") {
-      const cap = await askInline<"5" | "10" | "25" | "advisory">(
+      const cap = await askVertical<"5" | "10" | "25" | "advisory">(
         "Spend cap",
         [
           { value: "5", label: "$5 proxy", hint: "hard 429 cutoff via API key in host/.env" },
@@ -928,7 +928,7 @@ export async function runInitCommand(
     railStepStart(5, TOTAL, "Gate & End");
     const gateEngine: "builtin" | "opa-wasm" | "none" = nonInteractive
       ? "builtin"
-      : await askInline<"builtin" | "opa-wasm" | "none">("Policy Gate", [
+      : await askVertical<"builtin" | "opa-wasm" | "none">("Policy Gate", [
           { value: "builtin", label: "builtin (YAML)", hint: "declarative rules over signed Ledger" },
           { value: "opa-wasm", label: "opa-wasm", hint: "WebAssembly OPA Rego policy" },
           { value: "none", label: "none", hint: "no exit gate" },
@@ -1268,11 +1268,11 @@ export async function runAddCommand(
           ? (flags.runner as TestRunnerChoice)
           : nonInteractive
             ? "node"
-            : await askInline<TestRunnerChoice>("Runner", [
-                { value: "node", label: "node --test" },
-                { value: "pytest", label: "pytest" },
-                { value: "go", label: "go test" },
-                { value: "cargo", label: "cargo test" },
+            : await askVertical<TestRunnerChoice>("Holdout test runner", [
+                { value: "node", label: "node --test", hint: "Node.js built-in test runner" },
+                { value: "pytest", label: "pytest", hint: "Python pytest suite" },
+                { value: "go", label: "go test", hint: "Go test suite" },
+                { value: "cargo", label: "cargo test", hint: "Rust Cargo test suite" },
               ]);
       const id = slugify(nameArg ?? uniqueStepId("grade-holdout", steps));
       const holdoutRel = existsSync(path.join(baseDir, "holdout")) ? `./holdout-${id}` : "./holdout";
@@ -1315,9 +1315,9 @@ export async function runAddCommand(
           ? "opa-wasm"
           : flags.engine === "builtin" || nonInteractive
             ? "builtin"
-            : await askInline("Engine", [
-                { value: "builtin", label: "builtin (YAML)" },
-                { value: "opa-wasm", label: "opa-wasm" },
+            : await askVertical("Policy Gate engine", [
+                { value: "builtin", label: "builtin (YAML)", hint: "declarative YAML rules over signed Ledger" },
+                { value: "opa-wasm", label: "opa-wasm", hint: "WebAssembly OPA Rego policy" },
               ]);
       const gateName = slugify(nameArg ?? "security-gate");
       const gateManifest = defaultReleaseGate(
@@ -1350,12 +1350,12 @@ export async function runAddCommand(
           ? (nameArg as keyof HooksConfig)
           : nonInteractive
             ? "onAwaitingHuman"
-            : await askInline("Event", [
-                { value: "onAwaitingHuman", label: "onAwaitingHuman" },
-                { value: "onGateDeny", label: "onGateDeny" },
-                { value: "onFailure", label: "onFailure" },
-                { value: "afterRun", label: "afterRun" },
-                { value: "onRetry", label: "onRetry" },
+            : await askVertical("Lifecycle hook event", [
+                { value: "onAwaitingHuman", label: "onAwaitingHuman", hint: "when a run pauses for approval" },
+                { value: "onGateDeny", label: "onGateDeny", hint: "when a Gate blocks publication" },
+                { value: "onFailure", label: "onFailure", hint: "when a run fails" },
+                { value: "afterRun", label: "afterRun", hint: "when a run finishes (pass or fail)" },
+                { value: "onRetry", label: "onRetry", hint: "when a verify/approve loopback triggers" },
               ]);
       const url =
         typeof flags.webhook === "string"

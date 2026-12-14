@@ -33,7 +33,22 @@ function runProcess(params: {
 
     let stdout = "";
     let stderr = "";
+    let stdoutBuf = "";
+    let stderrBuf = "";
     let timedOut = false;
+
+    const flushLines = (
+      stream: "stdout" | "stderr",
+      buf: string,
+      flushRemainder: boolean,
+    ): string => {
+      const parts = buf.split(/\r?\n/);
+      const remainder = flushRemainder ? "" : (parts.pop() ?? "");
+      for (const line of parts) {
+        if (line) params.onLog?.(stream, line);
+      }
+      return remainder;
+    };
 
     const killChild = (): void => {
       if (!child.killed) {
@@ -61,17 +76,13 @@ function runProcess(params: {
     child.stdout.on("data", (chunk: Buffer) => {
       const text = chunk.toString("utf8");
       stdout += text;
-      for (const line of text.split(/\r?\n/)) {
-        if (line) params.onLog?.("stdout", line);
-      }
+      stdoutBuf = flushLines("stdout", stdoutBuf + text, false);
     });
 
     child.stderr.on("data", (chunk: Buffer) => {
       const text = chunk.toString("utf8");
       stderr += text;
-      for (const line of text.split(/\r?\n/)) {
-        if (line) params.onLog?.("stderr", line);
-      }
+      stderrBuf = flushLines("stderr", stderrBuf + text, false);
     });
 
     child.on("error", (err) => {
@@ -83,6 +94,8 @@ function runProcess(params: {
     child.on("close", (code) => {
       if (timer) clearTimeout(timer);
       params.signal?.removeEventListener("abort", onAbort);
+      flushLines("stdout", stdoutBuf, true);
+      flushLines("stderr", stderrBuf, true);
       const durationMs = Date.now() - startMs;
       if (timedOut) {
         reject(new SpiError("DOMAIN_FAILURE", "STEP_TIMEOUT", `Execution timed out after ${durationMs}ms`));

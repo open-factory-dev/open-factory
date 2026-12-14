@@ -150,7 +150,7 @@ describe("3-Question Scaffolder (spec-to-pr, auto-detect, .env)", () => {
         "--prompt",
         "Draft spec for pricing fix",
         "--repo",
-        sampleRepo,
+        `file://${path.resolve(process.cwd())}`,
         "--frozen-lockfile",
         "--state-dir",
         stateDir,

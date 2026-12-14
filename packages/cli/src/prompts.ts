@@ -1,6 +1,18 @@
 import readline from "node:readline";
 import { createInterface } from "node:readline/promises";
 
+/**
+ * Open Factory CLI Prompt Layout Rules:
+ * 1. Vertical (`askVertical`, ↑/↓) is the default for all top-level step choices
+ *    and standalone selectors so every option's description is visible at once.
+ *    Each prompt collapses cleanly to a single rail line once confirmed.
+ * 2. Horizontal (`askInline`, ←/→ or ↑/↓) is reserved strictly for:
+ *    - nested sub-options inside a repeating multi-step builder (e.g. configuring
+ *      each node's Runner / Access / Channel / Loopback inside Step 4), and
+ *    - compact 2-option binary confirms (`yes / no`, `paste now / later`).
+ * 3. Multi-select (`askMulti`, ■/□) is always vertical with Space to toggle.
+ */
+
 const useColor = Boolean(process.stdout.isTTY && !process.env.NO_COLOR);
 
 export const ui = {
@@ -159,10 +171,16 @@ export async function askInline<T extends string>(
         reject(new PromptCancelledError());
         return;
       }
-      if (key.name === "left" || key.name === "h") {
+      if (key.name === "left" || key.name === "h" || key.name === "up" || key.name === "k") {
         cursor = (cursor - 1 + choices.length) % choices.length;
         render(false);
-      } else if (key.name === "right" || key.name === "l" || key.name === "tab") {
+      } else if (
+        key.name === "right" ||
+        key.name === "l" ||
+        key.name === "down" ||
+        key.name === "j" ||
+        key.name === "tab"
+      ) {
         cursor = (cursor + 1) % choices.length;
         render(false);
       } else if (key.name === "return") {

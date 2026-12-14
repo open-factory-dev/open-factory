@@ -249,6 +249,8 @@ function runCommand(params: {
   args: string[];
   cwd: string;
   env?: Record<string, string>;
+  onStdoutLine?: (line: string) => void;
+  onStderrLine?: (line: string) => void;
 }): Promise<{ exitCode: number; stdout: string; stderr: string }> {
   return new Promise((resolve, reject) => {
     const child = spawn(params.cmd, params.args, {
@@ -258,24 +260,175 @@ function runCommand(params: {
     });
     let stdout = "";
     let stderr = "";
+    let stdoutBuf = "";
+    let stderrBuf = "";
+
+    const drainLines = (buf: string, cb: ((line: string) => void) | undefined, flushAll: boolean): string => {
+      if (!cb) return "";
+      const parts = buf.split(/\r?\n/);
+      const rem = flushAll ? "" : (parts.pop() ?? "");
+      for (const line of parts) {
+        if (line.trim()) cb(line);
+      }
+      return rem;
+    };
+
     child.stdout.on("data", (d: Buffer) => {
-      stdout += d.toString("utf8");
+      const text = d.toString("utf8");
+      stdout += text;
+      stdoutBuf = drainLines(stdoutBuf + text, params.onStdoutLine, false);
     });
     child.stderr.on("data", (d: Buffer) => {
-      stderr += d.toString("utf8");
+      const text = d.toString("utf8");
+      stderr += text;
+      stderrBuf = drainLines(stderrBuf + text, params.onStderrLine, false);
     });
     child.on("error", reject);
-    child.on("close", (code) => resolve({ exitCode: code ?? 1, stdout, stderr }));
+    child.on("close", (code) => {
+      drainLines(stdoutBuf, params.onStdoutLine, true);
+      drainLines(stderrBuf, params.onStderrLine, true);
+      resolve({ exitCode: code ?? 1, stdout, stderr });
+    });
   });
 }
 
-function parseClaudeJsonOutput(stdout: string): Partial<AgentRunMetrics> & { resultText?: string } {
+function truncateLine(text: string, maxLen = 110): string {
+  const single = text.replace(/\s+/g, " ").trim();
+  return single.length > maxLen ? `${single.slice(0, maxLen - 1)}…` : single;
+}
+
+function relativizeRepoPath(value: string, repoDir: string): string {
+  if (!repoDir) return value;
+  const prefix = repoDir.endsWith(path.sep) ? repoDir : `${repoDir}${path.sep}`;
+  if (value.startsWith(prefix)) return value.slice(prefix.length);
+  if (value === repoDir) return ".";
+  return value;
+}
+
+function formatToolCallSummary(name: string, input: Record<string, unknown> | undefined, repoDir: string): string {
+  if (!input || typeof input !== "object") return `→ ${name}`;
+  const fp = typeof input.file_path === "string"
+    ? relativizeRepoPath(input.file_path, repoDir)
+    : typeof input.path === "string"
+      ? relativizeRepoPath(input.path, repoDir)
+      : undefined;
+
+  if (name === "Read" || name === "Edit" || name === "Write" || name === "MultiEdit") {
+    return `→ ${name} ${fp ?? ""}`.trim();
+  }
+  if (name === "Glob") {
+    const pat = typeof input.pattern === "string" ? input.pattern : "";
+    return `→ Glob ${pat}${fp ? ` in ${fp}` : ""}`.trim();
+  }
+  if (name === "Grep") {
+    const pat = typeof input.pattern === "string" ? `"${truncateLine(input.pattern, 50)}"` : "";
+    return `→ Grep ${pat}${fp ? ` in ${fp}` : ""}`.trim();
+  }
+  if (name === "Bash") {
+    const cmd = typeof input.command === "string" ? truncateLine(input.command, 85) : "";
+    return `→ Bash ${cmd}`.trim();
+  }
+  const compact = truncateLine(JSON.stringify(input), 80);
+  return `→ ${name} ${compact}`;
+}
+
+/**
+ * Formats a single NDJSON line from `claude --output-format stream-json --verbose`
+ * into zero or more human-readable live activity lines.
+ */
+export function formatClaudeStreamEvent(line: string, repoDir = ""): string[] {
+  const trimmed = line.trim();
+  if (!trimmed.startsWith("{")) return [];
+  let ev: Record<string, unknown>;
+  try {
+    ev = JSON.parse(trimmed) as Record<string, unknown>;
+  } catch {
+    return [];
+  }
+
+  const out: string[] = [];
+  if (ev.type === "system" && ev.subtype === "init") {
+    const model = typeof ev.model === "string" ? ev.model : "claude";
+    const tools = Array.isArray(ev.tools) ? (ev.tools as string[]).join(",") : "";
+    out.push(`[claude] model=${model}${tools ? ` · tools=${tools}` : ""}`);
+    return out;
+  }
+
+  if (ev.type === "assistant" && ev.message && typeof ev.message === "object") {
+    const content = (ev.message as { content?: unknown }).content;
+    if (Array.isArray(content)) {
+      for (const block of content) {
+        if (!block || typeof block !== "object") continue;
+        const b = block as Record<string, unknown>;
+        if (b.type === "tool_use" && typeof b.name === "string") {
+          out.push(
+            `[claude] ${formatToolCallSummary(b.name, b.input as Record<string, unknown> | undefined, repoDir)}`,
+          );
+        } else if (b.type === "text" && typeof b.text === "string") {
+          const firstLine = b.text
+            .split(/\r?\n/)
+            .map((l) => l.trim())
+            .find((l) => l.length > 0 && !l.startsWith("```"));
+          if (firstLine) {
+            out.push(`[claude] ${truncateLine(firstLine, 120)}`);
+          }
+        }
+      }
+    }
+    return out;
+  }
+
+  if (ev.type === "user" && ev.message && typeof ev.message === "object") {
+    const content = (ev.message as { content?: unknown }).content;
+    if (Array.isArray(content)) {
+      for (const block of content) {
+        if (!block || typeof block !== "object") continue;
+        const b = block as Record<string, unknown>;
+        if (b.type === "tool_result" && b.is_error === true) {
+          const msg =
+            typeof b.content === "string"
+              ? truncateLine(b.content, 110)
+              : truncateLine(JSON.stringify(b.content ?? ""), 110);
+          out.push(`[claude] ! tool error: ${msg}`);
+        }
+      }
+    }
+    return out;
+  }
+
+  if (ev.type === "result") {
+    const turns = typeof ev.num_turns === "number" ? `${ev.num_turns} turn${ev.num_turns === 1 ? "" : "s"}` : undefined;
+    const cost =
+      typeof ev.total_cost_usd === "number"
+        ? `$${ev.total_cost_usd.toFixed(4)}`
+        : typeof ev.cost_usd === "number"
+          ? `$${ev.cost_usd.toFixed(4)}`
+          : undefined;
+    const usage = ev.usage as { input_tokens?: number; output_tokens?: number } | undefined;
+    const tokens =
+      usage && (usage.input_tokens !== undefined || usage.output_tokens !== undefined)
+        ? `${usage.input_tokens ?? 0} in / ${usage.output_tokens ?? 0} out`
+        : undefined;
+    const summary = [turns, cost, tokens].filter(Boolean).join(" · ");
+    out.push(`[claude] done${summary ? ` (${summary})` : ""}`);
+  }
+
+  return out;
+}
+
+export function parseClaudeJsonOutput(stdout: string): Partial<AgentRunMetrics> & { resultText?: string } {
   const trimmed = stdout.trim();
   if (!trimmed) return {};
   const lines = trimmed.split(/\r?\n/).filter(Boolean);
-  for (let i = lines.length - 1; i >= 0; i--) {
+
+  // First prefer an explicit stream-json `type: "result"` event; otherwise fall back to last valid JSON object
+  let fallback: (Partial<AgentRunMetrics> & { resultText?: string }) | undefined;
+  let lastAssistantText = "";
+
+  for (let i = 0; i < lines.length; i++) {
     try {
       const obj = JSON.parse(lines[i]!) as {
+        type?: string;
         result?: string;
         total_cost_usd?: number;
         cost_usd?: number;
@@ -283,10 +436,21 @@ function parseClaudeJsonOutput(stdout: string): Partial<AgentRunMetrics> & { res
         model?: string;
         modelUsage?: Record<string, { inputTokens?: number; outputTokens?: number }>;
         usage?: { input_tokens?: number; output_tokens?: number };
+        message?: { content?: Array<{ type?: string; text?: string }> };
       };
+
+      if (obj.type === "assistant" && Array.isArray(obj.message?.content)) {
+        const textParts = obj.message.content
+          .filter((b) => b.type === "text" && typeof b.text === "string")
+          .map((b) => b.text!);
+        if (textParts.length > 0) {
+          lastAssistantText = textParts.join("\n\n");
+        }
+      }
+
       const firstModelKey = obj.modelUsage ? Object.keys(obj.modelUsage)[0] : undefined;
       const modelUsageEntry = firstModelKey ? obj.modelUsage?.[firstModelKey] : undefined;
-      return {
+      const extracted: Partial<AgentRunMetrics> & { resultText?: string } = {
         resultText: typeof obj.result === "string" ? obj.result : undefined,
         model: obj.model ?? firstModelKey,
         toolCalls: obj.num_turns,
@@ -294,11 +458,21 @@ function parseClaudeJsonOutput(stdout: string): Partial<AgentRunMetrics> & { res
         outputTokens: obj.usage?.output_tokens ?? modelUsageEntry?.outputTokens,
         costUsd: obj.total_cost_usd ?? obj.cost_usd,
       };
+
+      if (obj.type === "result") {
+        return {
+          ...extracted,
+          resultText: extracted.resultText || lastAssistantText || undefined,
+        };
+      }
+      if (extracted.resultText !== undefined || extracted.costUsd !== undefined || extracted.model !== undefined) {
+        fallback = extracted;
+      }
     } catch {
-      // try previous line
+      // ignore non-JSON lines
     }
   }
-  return {};
+  return fallback ?? (lastAssistantText ? { resultText: lastAssistantText } : {});
 }
 
 function formatClaudeError(res: { exitCode: number; stdout: string; stderr: string }): string {
@@ -491,12 +665,29 @@ export async function runCodingAgentWorker(params: {
       FACTORY_TASK_JSON: JSON.stringify(task),
     };
 
+    const inferredReadOnlyFile = firstOutput
+      ? firstOutput.includes(".")
+        ? firstOutput
+        : `${firstOutput}.md`
+      : defaultOutputFileForMode(mode);
+    const targetFileName =
+      params.outputFile ??
+      process.env.FACTORY_OUTPUT_FILE ??
+      (readOnly ? inferredReadOnlyFile : "changes.patch");
+
+    if (backend !== "command") {
+      console.log(
+        `[${backend}] starting (${readOnly ? "read-only" : "edit-repo"} · output: ${targetFileName})`,
+      );
+    }
+
     if (backend === "claude") {
       const args = [
         "-p",
         prompt,
         "--output-format",
-        "json",
+        "stream-json",
+        "--verbose",
         "--permission-mode",
         readOnly ? "plan" : "acceptEdits",
         "--allowedTools",
@@ -505,7 +696,20 @@ export async function runCodingAgentWorker(params: {
       const model = params.model ?? process.env.FACTORY_AGENT_MODEL;
       if (model) args.push("--model", model);
 
-      const res = await runCommand({ cmd: "claude", args, cwd: repoDir, env: workerEnv });
+      const res = await runCommand({
+        cmd: "claude",
+        args,
+        cwd: repoDir,
+        env: workerEnv,
+        onStdoutLine: (line) => {
+          for (const msg of formatClaudeStreamEvent(line, repoDir)) {
+            console.log(msg);
+          }
+        },
+        onStderrLine: (line) => {
+          console.log(`[claude:err] ${truncateLine(line, 140)}`);
+        },
+      });
       if (res.exitCode !== 0) {
         throw new Error(formatClaudeError(res));
       }
@@ -513,7 +717,14 @@ export async function runCodingAgentWorker(params: {
       rawTextOutput = parsedMetrics.resultText ?? res.stdout.trim();
     } else if (backend === "codex") {
       const args = readOnly ? ["exec", prompt] : ["exec", "--full-auto", prompt];
-      const res = await runCommand({ cmd: "codex", args, cwd: repoDir, env: workerEnv });
+      const res = await runCommand({
+        cmd: "codex",
+        args,
+        cwd: repoDir,
+        env: workerEnv,
+        onStdoutLine: (line) => console.log(`[codex] ${truncateLine(line, 120)}`),
+        onStderrLine: (line) => console.log(`[codex] ${truncateLine(line, 120)}`),
+      });
       if (res.exitCode !== 0) {
         throw new Error(`codex CLI failed (exit ${res.exitCode}): ${res.stderr || res.stdout}`);
       }
@@ -525,6 +736,8 @@ export async function runCodingAgentWorker(params: {
         args: ["-p", prompt],
         cwd: repoDir,
         env: workerEnv,
+        onStdoutLine: (line) => console.log(`[gemini] ${truncateLine(line, 120)}`),
+        onStderrLine: (line) => console.log(`[gemini] ${truncateLine(line, 120)}`),
       });
       if (res.exitCode !== 0) {
         throw new Error(`gemini CLI failed (exit ${res.exitCode}): ${res.stderr || res.stdout}`);
@@ -541,6 +754,7 @@ export async function runCodingAgentWorker(params: {
         args: ["-c", customCmd],
         cwd: repoDir,
         env: workerEnv,
+        onStderrLine: (line) => console.log(`[command] ${truncateLine(line, 120)}`),
       });
       if (res.exitCode !== 0) {
         throw new Error(
@@ -565,15 +779,6 @@ export async function runCodingAgentWorker(params: {
 
     let outputPath: string;
     let changedFiles: string[] = [];
-    const inferredReadOnlyFile = firstOutput
-      ? firstOutput.includes(".")
-        ? firstOutput
-        : `${firstOutput}.md`
-      : defaultOutputFileForMode(mode);
-    const targetFileName =
-      params.outputFile ??
-      process.env.FACTORY_OUTPUT_FILE ??
-      (readOnly ? inferredReadOnlyFile : "changes.patch");
 
     if (readOnly) {
       const workspaceOutFile = path.join(repoDir, targetFileName);
