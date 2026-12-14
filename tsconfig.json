@@ -7,6 +7,7 @@
     { "path": "packages/sdk" },
     { "path": "plugins/worker-oci" },
     { "path": "plugins/worker-coding-agent" },
+    { "path": "plugins/worker-mcp" },
     { "path": "plugins/worker-slack-approval" },
     { "path": "plugins/channel-github-comment" },
     { "path": "plugins/sandbox-docker" },

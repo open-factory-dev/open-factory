@@ -7,4 +7,5 @@ export * from "./gate.js";
 export * from "./hooks.js";
 export * from "./proxy.js";
 export * from "./plugin-host.js";
+export * from "./otel.js";
 export * from "./engine.js";

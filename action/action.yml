@@ -1,0 +1,126 @@
+name: "Open Factory Run"
+description: "Run a verifiable, policy-governed Open Factory workflow (local or oci:// pack) with Ed25519 SLSA/Sigstore & OTLP trace export"
+branding:
+  icon: "shield"
+  color: "blue"
+
+inputs:
+  factory:
+    description: "Path to factory.yaml or OCI pack ref (e.g. oci://ghcr.io/open-factory-dev/spec-to-pr:v1)"
+    required: true
+  prompt:
+    description: "Inline task prompt"
+    required: false
+    default: ""
+  issue:
+    description: "GitHub issue number to run against"
+    required: false
+    default: ""
+  task-file:
+    description: "Path to task.json / task.yaml"
+    required: false
+    default: ""
+  repo:
+    description: "Target repository path or Git URL"
+    required: false
+    default: "."
+  channel:
+    description: "Optional HumanChannel override (e.g. github-comment, slack-approval, manual-approval)"
+    required: false
+    default: ""
+  frozen-lockfile:
+    description: "Fail closed if factory.lock does not match pinned sha256 digests"
+    required: false
+    default: "true"
+  verify-cosign:
+    description: "Verify OCI pack signature with Cosign before running"
+    required: false
+    default: "false"
+  proxy:
+    description: "Enable Control-Plane LLM & Credential Proxy metering"
+    required: false
+    default: "false"
+  export-sigstore:
+    description: "Directory to export Sigstore v0.3 DSSE attestation bundles"
+    required: false
+    default: ".factory/sigstore"
+  export-otlp:
+    description: "File path to export OpenTelemetry OTLP JSON trace"
+    required: false
+    default: ".factory/otlp-trace.json"
+
+outputs:
+  run-id:
+    description: "Executed Open Factory run ID"
+    value: ${{ steps.run.outputs.run_id }}
+  sigstore-dir:
+    description: "Directory containing exported Sigstore v0.3 DSSE bundles"
+    value: ${{ inputs.export-sigstore }}
+  otlp-file:
+    description: "Exported OpenTelemetry OTLP trace JSON file"
+    value: ${{ inputs.export-otlp }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Setup Node.js 22
+      uses: actions/setup-node@v4
+      with:
+        node-version: "22"
+
+    - name: Install Open Factory CLI
+      shell: bash
+      run: |
+        if [ -f "${{ github.action_path }}/../packages/cli/dist/bin.js" ]; then
+          echo "OF_BIN=node ${{ github.action_path }}/../packages/cli/dist/bin.js" >> "$GITHUB_ENV"
+        else
+          npm install --no-save @open-factory/cli
+          echo "OF_BIN=npx --no-install factory" >> "$GITHUB_ENV"
+        fi
+
+    - name: Execute Open Factory workflow
+      id: run
+      shell: bash
+      run: |
+        set -euo pipefail
+        ARGS=(run)
+        FACTORY_REF="${{ inputs.factory }}"
+        if [[ "$FACTORY_REF" == oci://* || "$FACTORY_REF" == oci+http://* ]]; then
+          ARGS+=("$FACTORY_REF")
+        else
+          ARGS+=(-f "$FACTORY_REF")
+        fi
+
+        if [ -n "${{ inputs.prompt }}" ]; then
+          ARGS+=(--prompt "${{ inputs.prompt }}")
+        elif [ -n "${{ inputs.issue }}" ]; then
+          ARGS+=(--issue "${{ inputs.issue }}")
+        elif [ -n "${{ inputs.task-file }}" ]; then
+          ARGS+=(-t "${{ inputs.task-file }}")
+        fi
+
+        if [ -n "${{ inputs.repo }}" ]; then
+          ARGS+=(--repo "${{ inputs.repo }}")
+        fi
+        if [ -n "${{ inputs.channel }}" ]; then
+          ARGS+=(--channel "${{ inputs.channel }}")
+        fi
+        if [ "${{ inputs.frozen-lockfile }}" = "true" ] && [[ "$FACTORY_REF" != oci://* ]]; then
+          ARGS+=(--frozen-lockfile)
+        fi
+        if [ "${{ inputs.verify-cosign }}" = "true" ]; then
+          ARGS+=(--verify-cosign)
+        fi
+        if [ "${{ inputs.proxy }}" = "true" ]; then
+          ARGS+=(--proxy)
+        fi
+
+        OUTPUT=$($OF_BIN "${ARGS[@]}" | tee /dev/stderr)
+        RUN_ID=$(echo "$OUTPUT" | grep -Eo 'run_[a-zA-Z0-9-]+' | head -n 1 || true)
+        echo "run_id=${RUN_ID}" >> "$GITHUB_OUTPUT"
+
+        if [ -n "$RUN_ID" ]; then
+          $OF_BIN inspect "$RUN_ID" \
+            --export-sigstore "${{ inputs.export-sigstore }}" \
+            --export-otlp "${{ inputs.export-otlp }}"
+        fi

@@ -26,6 +26,7 @@
     "@open-factory/spec": "0.1.0",
     "@open-factory/verifier-testcontainers": "0.1.0",
     "@open-factory/worker-coding-agent": "0.1.0",
+    "@open-factory/worker-mcp": "0.1.0",
     "@open-factory/worker-oci": "0.1.0",
     "@open-factory/worker-slack-approval": "0.1.0"
   }

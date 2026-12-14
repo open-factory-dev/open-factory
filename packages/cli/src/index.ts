@@ -23,6 +23,8 @@ import {
   LocalArtifactRouter,
   S3ArtifactRouter,
   WorkflowEngine,
+  buildOtlpTracePayload,
+  exportOtlpTraceHttp,
   isRemoteGitUrl,
   loadExternalPlugins,
   type ArtifactRouter,
@@ -74,6 +76,7 @@ import {
   runInitCommand,
   sanitizeManifestForYaml,
 } from "./scaffold.js";
+import { startTeamServer } from "./serve.js";
 import { startStudioServer } from "./studio.js";
 import { startWatchDaemon } from "./watch.js";
 
@@ -436,20 +439,21 @@ function printEvent(ev: EngineEvent): void {
 }
 
 function printUsage(): void {
-  console.log(`open-factory (v0.6) — OSS Software Factory Framework CLI
+  console.log(`open-factory (v1.0) — OSS Software Factory Framework CLI
 
 Usage:
   factory init     [dir] [--preset spec-to-pr|bugfix|code-review] [--trigger manual|github-issue-labeled|url-watch|git-watch|file-watch|webhook|cron] [--yes]
   factory studio   [-f factory.yaml] [--repo <dir|url>] [--port 4321]   Open local Visual Web Studio in browser
   factory add      <trigger|step|approve|verifier|factory|gate|hook> [name] [-f factory.yaml] [--yes]
   factory watch    -f <factory.yaml> [--repo <dir|url>] [--channel <name>] [--port 8787] [--prevent-sleep] [--proxy] [--state-dir .factory]
+  factory serve    -f <factory.yaml> [--repo <dir|url>] [--host 127.0.0.1] [--port 8080] [--api-token <bearer>] [--otlp-endpoint <url>] [--state-dir .factory]
   factory doctor   Check local runtimes, coding agent CLIs, Docker, gh, Slack, and S3 env
   factory validate -f <factory.yaml> [--gates <dir>]
   factory lock     -f <factory.yaml> [-o <factory.lock>]
-  factory run      [oci://...] [-f <factory.yaml>] (-t <task.json> | --prompt "<text>" | --issue <num>) [--repo <dir|url>] [--channel <name>] [--proxy] [--verify-cosign] [--s3-bucket <name>] [--gates <dir>] [--lock <factory.lock>] [--frozen-lockfile] [--state-dir .factory]
+  factory run      [oci://...] [-f <factory.yaml>] (-t <task.json> | --prompt "<text>" | --issue <num>) [--repo <dir|url>] [--channel <name>] [--proxy] [--otlp-endpoint <url>] [--verify-cosign] [--s3-bucket <name>] [--gates <dir>] [--lock <factory.lock>] [--frozen-lockfile] [--state-dir .factory]
   factory resume   [runId] [--token <resumeToken>] [--approve | --revise "<feedback>" | --reject] [--answer "<text>" | --response <file>] [--channel <name>] [--proxy] [--state-dir .factory]
   factory replay   <runId> --from <stepId> [--workspace <dir>] [--proxy] [--state-dir .factory]
-  factory inspect  <runId> [--export-sigstore <dir>] [--state-dir .factory]
+  factory inspect  <runId> [--export-sigstore <dir>] [--export-otlp <file.json>] [--state-dir .factory]
   factory runs     [--state-dir .factory]
   factory pack     build -f <factory.yaml> -o <outDir> [--version 0.1.0]
   factory pack     push  -f <factory.yaml> --to <oci://...> [--token <bearer>]
@@ -596,6 +600,88 @@ export async function runCli(argv: string[]): Promise<number> {
       process.on("SIGTERM", onSig);
     });
     await studio.stop();
+    return 0;
+  }
+
+  if (command === "serve") {
+    const file = typeof flags.file === "string" ? flags.file : "factory.yaml";
+    const factoryPath = await resolveOciOrLocalFactoryPath(file, process.cwd(), stateDir, authToken, flags);
+    const baseDir = path.dirname(factoryPath);
+    await loadDotEnv(baseDir);
+    const repoPath = resolveRepoArg(flags.repo);
+    const gatesDir =
+      typeof flags.gates === "string" ? path.resolve(process.cwd(), flags.gates) : undefined;
+
+    const { factory, gates } = await resolveFactoryWithInheritance(factoryPath, {
+      gatesDir,
+      cacheDir: path.join(stateDir, "packs"),
+      authToken,
+    });
+    const lockPath = path.join(baseDir, "factory.lock");
+    const lock = existsSync(lockPath)
+      ? await readLockfile(lockPath)
+      : await generateLockfile(factory, { baseDir });
+    const ir = compileToCanonicalIR(factory, gates, lock);
+
+    const plugins = createDefaultPlugins(stateDir, baseDir);
+    const gateBroker = new GateBroker([
+      new BuiltinGateEvaluator(),
+      new OpaWasmGateEvaluator(baseDir),
+    ]);
+    const extRegistry = await attachExternalPlugins(
+      plugins,
+      gateBroker,
+      ir.factory.config.plugins,
+      baseDir,
+      stateDir,
+      authToken,
+    );
+    const engine = new WorkflowEngine({
+      stateDir,
+      workspaceRoot: baseDir,
+      cas: createArtifactRouter(stateDir, flags),
+      gateBroker,
+      plugins,
+      subFactoryResolver: createSubFactoryResolver(stateDir, authToken, flags),
+    });
+
+    const host = typeof flags.host === "string" ? flags.host : "127.0.0.1";
+    const port = typeof flags.port === "string" ? Number.parseInt(flags.port, 10) : 8080;
+    const apiToken =
+      typeof flags["api-token"] === "string" ? flags["api-token"] : process.env.FACTORY_API_TOKEN;
+    const otlpEndpoint =
+      typeof flags["otlp-endpoint"] === "string"
+        ? flags["otlp-endpoint"]
+        : process.env.OTEL_EXPORTER_OTLP_ENDPOINT;
+
+    const srv = await startTeamServer({
+      ir,
+      engine,
+      defaultRepoPath: repoPath,
+      host,
+      port,
+      apiToken,
+      otlpEndpoint,
+    });
+
+    console.log(`\n◆ Open Factory Control Plane Server running at ${srv.url}`);
+    console.log(`  Factory:  ${ir.factory.metadata.name}`);
+    console.log(`  Auth:     ${apiToken ? "Bearer token enabled" : "local mode (no token)"}`);
+    console.log(`  Press Ctrl+C to stop.\n`);
+
+    await new Promise<void>((resolve) => {
+      const onSig = () => {
+        process.off("SIGINT", onSig);
+        process.off("SIGTERM", onSig);
+        resolve();
+      };
+      process.on("SIGINT", onSig);
+      process.on("SIGTERM", onSig);
+    });
+
+    await srv.stop();
+    await extRegistry?.closeAll().catch(() => undefined);
+    engine.store.close();
     return 0;
   }
 
@@ -1004,6 +1090,20 @@ export async function runCli(argv: string[]): Promise<number> {
       if (summary.run.errorMessage) {
         console.error(`  Error: ${summary.run.errorMessage}`);
       }
+      const otlpEndpoint =
+        typeof flags["otlp-endpoint"] === "string"
+          ? flags["otlp-endpoint"]
+          : process.env.OTEL_EXPORTER_OTLP_ENDPOINT;
+      if (otlpEndpoint) {
+        const steps = engine.store.getStepExecutions(summary.run.id);
+        const gates = engine.store.getGateDecisions(summary.run.id);
+        const atts = engine.store.getAttestations(summary.run.id);
+        const ledger = engine.ledger.buildSummaryView(summary.run.id, atts);
+        await exportOtlpTraceHttp({
+          endpoint: otlpEndpoint,
+          payload: buildOtlpTracePayload({ run: summary.run, steps, gates, ledger }),
+        }).catch(() => undefined);
+      }
       return summary.run.status === "SUCCEEDED" || summary.run.status === "AWAITING_HUMAN" ? 0 : 1;
     } finally {
       await extRegistry?.closeAll().catch(() => undefined);
@@ -1187,6 +1287,20 @@ export async function runCli(argv: string[]): Promise<number> {
       for (const pub of summary.publications) {
         console.log(`  Published (${pub.publisherName}): ${pub.url ?? pub.publishId}`);
       }
+      const otlpEndpoint =
+        typeof flags["otlp-endpoint"] === "string"
+          ? flags["otlp-endpoint"]
+          : process.env.OTEL_EXPORTER_OTLP_ENDPOINT;
+      if (otlpEndpoint) {
+        const steps = engine.store.getStepExecutions(summary.run.id);
+        const gates = engine.store.getGateDecisions(summary.run.id);
+        const atts = engine.store.getAttestations(summary.run.id);
+        const ledger = engine.ledger.buildSummaryView(summary.run.id, atts);
+        await exportOtlpTraceHttp({
+          endpoint: otlpEndpoint,
+          payload: buildOtlpTracePayload({ run: summary.run, steps, gates, ledger }),
+        }).catch(() => undefined);
+      }
       return summary.run.status === "SUCCEEDED" || summary.run.status === "AWAITING_HUMAN" ? 0 : 1;
     } catch (err) {
       if (err instanceof PromptCancelledError) {
@@ -1341,6 +1455,13 @@ export async function runCli(argv: string[]): Promise<number> {
           await writeFile(outFile, JSON.stringify(bundle, null, 2), "utf8");
         }
         console.log(`\nExported ${attestations.length} Sigstore v0.3 DSSE bundle(s) to ${exportDir}`);
+      }
+      if (typeof flags["export-otlp"] === "string") {
+        const outPath = path.resolve(process.cwd(), flags["export-otlp"]);
+        await mkdir(path.dirname(outPath), { recursive: true });
+        const payload = buildOtlpTracePayload({ run, steps, gates, ledger: ledgerView });
+        await writeFile(outPath, JSON.stringify(payload, null, 2), "utf8");
+        console.log(`\nExported OpenTelemetry OTLP trace JSON to ${outPath}`);
       }
       return 0;
     } finally {

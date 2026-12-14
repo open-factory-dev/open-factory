@@ -315,11 +315,15 @@ export class LocalProcessSandboxDriver implements SandboxDriver {
         }
         return { cmd: resolved, args: [] };
       }
-      // Resolve bundled coding-agent CLI regardless of user's cwd (works for global / npx installs)
-      if (req.workerRef === "open-factory-coding-agent") {
+      // Resolve bundled coding-agent & mcp-worker CLIs regardless of user's cwd (works for global / npx installs)
+      if (req.workerRef === "open-factory-coding-agent" || req.workerRef === "open-factory-mcp-worker") {
+        const pkgName =
+          req.workerRef === "open-factory-mcp-worker"
+            ? "@open-factory/worker-mcp"
+            : "@open-factory/worker-coding-agent";
         try {
           const reqFromHere = createRequire(import.meta.url);
-          const pkgEntry = reqFromHere.resolve("@open-factory/worker-coding-agent");
+          const pkgEntry = reqFromHere.resolve(pkgName);
           const binPath = path.join(path.dirname(pkgEntry), "bin.js");
           if (existsSync(binPath)) {
             return { cmd: process.execPath, args: [binPath] };

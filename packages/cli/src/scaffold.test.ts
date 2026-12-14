@@ -15,6 +15,7 @@ import { WorkflowEngine } from "@open-factory/core";
 import { loadFactoryFile } from "@open-factory/pack";
 import { loadDotEnv, upsertDotEnv } from "./env.js";
 import { runCli } from "./index.js";
+import { startTeamServer } from "./serve.js";
 import { startStudioServer, type StudioStateModel } from "./studio.js";
 import {
   checkGitRefForChange,
@@ -907,6 +908,130 @@ config:
       assert.equal(updated?.status, "SUCCEEDED");
     } finally {
       await daemon.stop();
+      engine.store.close();
+      await rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("factory serve exposes Bearer-protected REST API, OTLP traces, dashboard HTML, and resume endpoint", async () => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), "of-v10-serve-"));
+    const mockSandbox: SandboxDriver = {
+      handshake: { spiVersion: SPI_VERSION, name: "mock", capabilities: [] },
+      async create(req) {
+        return { id: `sbx_${req.stepId}`, driver: "mock", image: "mock", workDir: tmpDir };
+      },
+      async exec(req) {
+        await writeFile(path.join(req.outputDir, "spec.md"), "# Team Server Spec\nReady.\n", "utf8");
+        return { exitCode: 0, durationMs: 4, stdout: "ok", stderr: "" };
+      },
+      async destroy() {},
+    };
+    const mockApprover: WorkerDriver = {
+      handshake: { spiVersion: SPI_VERSION, name: "manual-approval", capabilities: ["worker.async-human"] },
+      async execute() {
+        return {
+          outcome: "AWAITING_HUMAN",
+          resumeToken: "srv_tok_1",
+          outputs: [],
+          trace: { workerId: "manual-approval", exitCode: 0 },
+          usage: { durationMs: 0, metering: "worker-reported" },
+        };
+      },
+    };
+    const engine = new WorkflowEngine({
+      stateDir: path.join(tmpDir, ".factory"),
+      workspaceRoot: tmpDir,
+      plugins: {
+        sandboxes: new Map([["mock", mockSandbox]]),
+        workers: new Map([["manual-approval", mockApprover]]),
+        verifiers: new Map(),
+        publishers: new Map(),
+      },
+    });
+    const ir: CanonicalIR = {
+      irVersion: "v1alpha1",
+      pinnedDigests: {},
+      gates: [],
+      factory: {
+        apiVersion: "factory.oss/v1alpha1",
+        kind: "Factory",
+        metadata: { name: "team-demo", labels: {} },
+        config: {
+          triggers: [{ type: "manual" }],
+          sandboxes: { s1: { driver: "mock", image: "mock", egress: "deny-all", env: {} } },
+          workflow: {
+            steps: [
+              { id: "spec", kind: "work", sandbox: "s1", worker: "mock", inputs: ["task"], outputs: ["spec"] },
+              { id: "clarify", kind: "approve", worker: "manual-approval", inputs: ["task", "spec.spec"] },
+            ],
+          },
+          publishers: [],
+        },
+      },
+    };
+
+    const srv = await startTeamServer({
+      ir,
+      engine,
+      port: 0,
+      apiToken: "secret-team-token",
+      onLog: () => {},
+    });
+
+    try {
+      const dash = await fetch(`${srv.url}/`);
+      assert.equal(dash.status, 200);
+      assert.ok((await dash.text()).includes("Open Factory Control Plane"));
+
+      // Unauthenticated POST rejected fail-closed with 401
+      const unauth = await fetch(`${srv.url}/api/runs`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ prompt: "Unauthorized attempt" }),
+      });
+      assert.equal(unauth.status, 401);
+
+      // Authorized POST runs workflow until AWAITING_HUMAN
+      const runRes = await fetch(`${srv.url}/api/runs`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: "Bearer secret-team-token",
+        },
+        body: JSON.stringify({ prompt: "Build team API" }),
+      });
+      assert.equal(runRes.status, 200);
+      const { runId, status } = (await runRes.json()) as { runId: string; status: string };
+      assert.equal(status, "AWAITING_HUMAN");
+
+      // Detail endpoint includes spec.md preview and OTLP trace endpoint returns valid resourceSpans
+      const detail = (await (await fetch(`${srv.url}/api/runs/${runId}`)).json()) as {
+        previews: Record<string, string>;
+      };
+      assert.ok(detail.previews["spec.md"]?.includes("Team Server Spec"));
+
+      const otlp = (await (await fetch(`${srv.url}/api/runs/${runId}/otlp`)).json()) as {
+        resourceSpans: unknown[];
+      };
+      assert.equal(otlp.resourceSpans.length, 1);
+
+      // Resume via REST API -> SUCCEEDED
+      const resRes = await fetch(`${srv.url}/api/runs/${runId}/resume`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: "Bearer secret-team-token",
+        },
+        body: JSON.stringify({ decision: "approve", answer: "Approved by team" }),
+      });
+      assert.equal(resRes.status, 200);
+      const resumed = (await resRes.json()) as { status: string };
+      assert.equal(resumed.status, "SUCCEEDED");
+
+      // Also verify official composite GitHub Action manifest exists
+      assert.equal(existsSync(path.resolve(process.cwd(), "action/action.yml")), true);
+    } finally {
+      await srv.stop();
       engine.store.close();
       await rm(tmpDir, { recursive: true, force: true });
     }
