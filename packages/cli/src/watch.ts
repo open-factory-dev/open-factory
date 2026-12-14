@@ -302,6 +302,8 @@ export interface WatchDaemonOptions {
   stateDir?: string;
   channelOverride?: string;
   enableProxy?: boolean;
+  allowUnsafeLocal?: boolean;
+  requireIsolatedRuntime?: boolean;
   port?: number;
   pollIntervalMs?: number;
   preventSleep?: boolean;
@@ -359,6 +361,8 @@ export async function startWatchDaemon(opts: WatchDaemonOptions): Promise<WatchD
         repoPath: opts.repoPath,
         enableProxy: opts.enableProxy,
         channelOverride: opts.channelOverride,
+        allowUnsafeLocal: opts.allowUnsafeLocal,
+        requireIsolatedRuntime: opts.requireIsolatedRuntime,
         onEvent: (ev) => {
           const prefix = ev.stepId ? `[${ev.runId} | ${ev.stepId}]` : `[${ev.runId}]`;
           log(`${prefix} ${ev.message}`);

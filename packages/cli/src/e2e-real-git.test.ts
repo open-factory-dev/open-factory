@@ -25,7 +25,10 @@ test("Real Git repo + coding-agent worker + out-of-band node --test holdout repa
     `import { writeFileSync } from "node:fs";
 const iter = Number(process.env.FACTORY_ITERATION || "1");
 const feedback = process.env.FACTORY_FEEDBACK || "";
-const fixRangeError = iter >= 2 && feedback.includes("RangeError");
+if (iter >= 2 && (feedback.includes("47.5") || feedback.includes("50.97") || feedback.includes("RangeError"))) {
+  throw new Error("Hidden holdout details leaked into FACTORY_FEEDBACK: " + feedback);
+}
+const fixRangeError = iter >= 2 && feedback.includes("1 of 4 hidden holdout check(s) failed");
 
 const code = fixRangeError
   ? \`export function calculateOrderTotal(items, couponPercent = 0) {
@@ -100,7 +103,8 @@ console.log(JSON.stringify({ model: "test-harness-v1", toolCalls: 2, costUsd: 0.
     const prMd = await readFile(prMdPath, "utf8");
     const prPatch = await readFile(prPatchPath, "utf8");
 
-    assert.match(prMd, /## Verified Patch Diff/);
+    assert.match(prMd, /## Candidate Patch Diff \(Unverified\)/);
+    assert.match(prMd, /SLSA Build Level:\*\* L0 \(untrusted local host\)/);
     assert.match(prMd, /Holdout Verification:\*\* PASSED \(pass rate: 100\.0%\)/);
     assert.match(prPatch, /diff --git a\/pricing\.mjs b\/pricing\.mjs/);
     assert.match(prPatch, /\+  if \(couponPercent < 0 \|\| couponPercent > 100\)/);

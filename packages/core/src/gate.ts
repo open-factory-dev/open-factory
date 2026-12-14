@@ -208,6 +208,24 @@ export class GateBroker {
       results.push({ gateName: gate.metadata.name, decision });
     }
 
+    // Fail-closed: if policy gates are loaded, a publisher cannot bypass them by relabeling
+    // the factory or removing requireGates so that zero gates match.
+    if (params.gates.length > 0 && matched.length === 0 && results.length === 0) {
+      results.push({
+        gateName: "policy-coverage",
+        decision: {
+          verdict: "DENY",
+          violations: [
+            {
+              gate: "policy-coverage",
+              ruleId: "policy.no-matching-gate",
+              message: `Publisher "${params.publisherName}" matched 0 of ${params.gates.length} loaded policy gate(s) — fail-closed`,
+            },
+          ],
+        },
+      });
+    }
+
     if (results.some((r) => r.decision.verdict === "DENY")) {
       return { verdict: "DENY", results };
     }

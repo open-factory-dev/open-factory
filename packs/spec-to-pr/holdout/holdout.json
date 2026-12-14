@@ -1,4 +1,6 @@
 {
   "command": ["node", "--test", "./spec.test.mjs"],
+  "expectedTests": 1,
+  "feedbackMode": "count",
   "description": "Out-of-band holdout verification for spec-to-pr pack"
 }

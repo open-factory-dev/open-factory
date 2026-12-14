@@ -132,6 +132,7 @@ config:
       path.join(repoRoot, "examples", "real-bugfix-factory", "sample-app"),
       "--state-dir",
       stateDir,
+      "--unsafe-local",
     ]);
     assert.equal(runCode, 0);
 
@@ -153,6 +154,7 @@ config:
       dir,
       "--state-dir",
       stateDir,
+      "--unsafe-local",
     ]);
     assert.equal(resumeCode, 0);
 
@@ -168,7 +170,7 @@ config:
       "utf8",
     );
     assert.match(md, /Holdout Verification:\*\* PASSED \(pass rate: 100\.0%\)/);
-    assert.match(md, /## Verified Patch Diff/);
+    assert.match(md, /## Candidate Patch Diff \(Unverified\)/);
   } finally {
     if (prevAgent === undefined) delete process.env.FACTORY_AGENT;
     else process.env.FACTORY_AGENT = prevAgent;

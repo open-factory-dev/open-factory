@@ -7,12 +7,20 @@ export interface ModelPricing {
 }
 
 export const DEFAULT_MODEL_PRICING: Record<string, ModelPricing> = {
+  "claude-opus-4-6": { inputPerMillionUsd: 15, outputPerMillionUsd: 75 },
+  "claude-opus-4-5": { inputPerMillionUsd: 5, outputPerMillionUsd: 25 },
   "claude-opus-4": { inputPerMillionUsd: 15, outputPerMillionUsd: 75 },
+  "claude-sonnet-4-6": { inputPerMillionUsd: 3, outputPerMillionUsd: 15 },
+  "claude-sonnet-4-5": { inputPerMillionUsd: 3, outputPerMillionUsd: 15 },
   "claude-sonnet-4": { inputPerMillionUsd: 3, outputPerMillionUsd: 15 },
+  "claude-haiku-4-5": { inputPerMillionUsd: 1, outputPerMillionUsd: 5 },
   "claude-haiku-4": { inputPerMillionUsd: 0.8, outputPerMillionUsd: 4 },
-  "gpt-4o": { inputPerMillionUsd: 2.5, outputPerMillionUsd: 10 },
-  "gpt-4.1": { inputPerMillionUsd: 2, outputPerMillionUsd: 8 },
+  "gpt-5-mini": { inputPerMillionUsd: 0.25, outputPerMillionUsd: 2 },
+  "gpt-5": { inputPerMillionUsd: 1.25, outputPerMillionUsd: 10 },
+  "o4-mini": { inputPerMillionUsd: 1.1, outputPerMillionUsd: 4.4 },
   "o3": { inputPerMillionUsd: 2, outputPerMillionUsd: 8 },
+  "gpt-4.1": { inputPerMillionUsd: 2, outputPerMillionUsd: 8 },
+  "gpt-4o": { inputPerMillionUsd: 2.5, outputPerMillionUsd: 10 },
   "gemini-2.5-pro": { inputPerMillionUsd: 1.25, outputPerMillionUsd: 10 },
   "gemini-2.5-flash": { inputPerMillionUsd: 0.15, outputPerMillionUsd: 0.6 },
   default: { inputPerMillionUsd: 3, outputPerMillionUsd: 15 },

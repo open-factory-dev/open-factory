@@ -196,6 +196,15 @@ export async function writeLockfile(filePath: string, lock: FactoryLock): Promis
 
 export function validateWorkflowGraph(factory: FactoryManifest): string[] {
   const errors: string[] = [];
+
+  for (const [sbxName, sbx] of Object.entries(factory.config.sandboxes)) {
+    if (sbx.egressAllowlist && sbx.egressAllowlist.length > 0) {
+      errors.push(
+        `Sandbox "${sbxName}" defines egressAllowlist, which is not enforced yet. Use egress: deny-all or remove egressAllowlist.`,
+      );
+    }
+  }
+
   if (factory.config.workflow.steps.length === 0) {
     errors.push("Workflow must define at least one step (directly or via extends)");
     return errors;

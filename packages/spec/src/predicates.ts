@@ -8,6 +8,7 @@ export const PREDICATE_TYPES = {
   AGENT_TRACE_V1: "https://factory.oss/agent-trace/v1",
   EVAL_SUMMARY_V1: "https://factory.oss/eval-summary/v1",
   VULN_SUMMARY_V1: "https://factory.oss/vuln-summary/v1",
+  WORKER_CLAIM_V1: "https://factory.oss/worker-claim/v1",
 } as const;
 
 export type PredicateType = (typeof PREDICATE_TYPES)[keyof typeof PREDICATE_TYPES];
@@ -51,6 +52,7 @@ export const EvalSummaryPredicateSchema = z.object({
   iteration: z.number().int().positive(),
   passed: z.boolean(),
   passRate: z.number().min(0).max(1),
+  isolated: z.boolean().optional(),
   metrics: z.record(z.number()).default({}),
 });
 export type EvalSummaryPredicate = z.infer<typeof EvalSummaryPredicateSchema>;
@@ -82,7 +84,7 @@ export const SlsaProvenancePredicateSchema = z.object({
   runDetails: z.object({
     builder: z.object({
       id: z.string().min(1),
-      slsaBuildLevel: z.number().int().min(1).max(3).default(3),
+      slsaBuildLevel: z.number().int().min(0).max(3).default(0),
     }),
     metadata: z.object({
       invocationId: z.string().min(1),

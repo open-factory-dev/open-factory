@@ -180,12 +180,17 @@ function autoInputsForStep(
 }
 
 export function holdoutTemplates(runner: TestRunnerChoice): {
-  manifest: { command: string[]; copyTo: string };
+  manifest: { command: string[]; copyTo: string; expectedTests: number; feedbackMode: "count" };
   testFile: { name: string; content: string };
 } {
   if (runner === "pytest") {
     return {
-      manifest: { command: ["pytest", "-q", ".holdout-tests"], copyTo: ".holdout-tests" },
+      manifest: {
+        command: ["pytest", "-q", ".holdout-tests"],
+        copyTo: ".holdout-tests",
+        expectedTests: 1,
+        feedbackMode: "count",
+      },
       testFile: {
         name: "test_acceptance.py",
         content: `def test_acceptance():\n    # Out-of-band holdout check executed by Open Factory Verifier\n    assert True\n`,
@@ -194,7 +199,12 @@ export function holdoutTemplates(runner: TestRunnerChoice): {
   }
   if (runner === "go") {
     return {
-      manifest: { command: ["go", "test", "./..."], copyTo: "holdout_test" },
+      manifest: {
+        command: ["go", "test", "./..."],
+        copyTo: "holdout_test",
+        expectedTests: 1,
+        feedbackMode: "count",
+      },
       testFile: {
         name: "acceptance_test.go",
         content: `package holdout_test\n\nimport "testing"\n\nfunc TestAcceptance(t *testing.T) {}\n`,
@@ -203,7 +213,12 @@ export function holdoutTemplates(runner: TestRunnerChoice): {
   }
   if (runner === "cargo") {
     return {
-      manifest: { command: ["cargo", "test"], copyTo: "tests" },
+      manifest: {
+        command: ["cargo", "test"],
+        copyTo: "tests",
+        expectedTests: 1,
+        feedbackMode: "count",
+      },
       testFile: {
         name: "holdout_acceptance.rs",
         content: `#[test]\nfn holdout_acceptance() {\n    assert!(true);\n}\n`,
@@ -214,6 +229,8 @@ export function holdoutTemplates(runner: TestRunnerChoice): {
     manifest: {
       command: ["node", "--test", ".holdout-tests/acceptance.test.mjs"],
       copyTo: ".holdout-tests",
+      expectedTests: 1,
+      feedbackMode: "count",
     },
     testFile: {
       name: "acceptance.test.mjs",
@@ -294,11 +311,11 @@ export function defaultReleaseGate(
         ...(requireSlsaL3
           ? [
               {
-                id: "slsa-level-3",
+                id: "slsa-level-2",
                 field: "ledger.slsaBuildLevel",
                 op: ">=" as const,
-                value: 3,
-                message: "Hermetic SLSA Build Level 3 isolation (--network=none) is required",
+                value: 2,
+                message: "Isolated hermetic sandbox execution (SLSA Build Level >= 2) is required",
                 onFail: "DENY" as const,
               },
             ]
@@ -765,12 +782,12 @@ export async function runInitCommand(
     const sandboxFlag =
       typeof flags.sandbox === "string" ? (flags.sandbox as SandboxDriverChoice) : undefined;
     const sandboxDriver: SandboxDriverChoice = nonInteractive
-      ? (sandboxFlag ?? "local")
+      ? (sandboxFlag ?? "docker")
       : (sandboxFlag ??
         (await askVertical<SandboxDriverChoice>("Sandbox isolation", [
-          { value: "local", label: "local", hint: "fast local CLI execution" },
-          { value: "docker", label: "docker", hint: "hermetic --network=none container (SLSA L3)" },
-          { value: "firecracker", label: "firecracker", hint: "Linux KVM microVM with snapshots" },
+          { value: "docker", label: "docker", hint: "isolated --network=none container (SLSA L2; recommended)" },
+          { value: "local", label: "local", hint: "untrusted host process (requires --unsafe-local, SLSA L0)" },
+          { value: "firecracker", label: "firecracker", hint: "experimental Linux KVM microVM (needs guest exec runner)" },
         ])));
 
     const hasApiKeyForAgent =

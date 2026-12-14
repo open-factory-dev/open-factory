@@ -94,6 +94,8 @@ describe("3-Question Scaffolder (spec-to-pr, auto-detect, .env)", () => {
           "bugfix",
           "--agent",
           "command",
+          "--sandbox",
+          "local",
           "--no-proxy",
           "--yes",
         ]),
@@ -110,6 +112,7 @@ describe("3-Question Scaffolder (spec-to-pr, auto-detect, .env)", () => {
         "--repo",
         sampleRepo,
         "--frozen-lockfile",
+        "--unsafe-local",
         "--state-dir",
         stateDir,
       ]);
@@ -142,6 +145,8 @@ describe("3-Question Scaffolder (spec-to-pr, auto-detect, .env)", () => {
           "minimal",
           "--agent",
           "command",
+          "--sandbox",
+          "local",
           "--no-proxy",
           "--yes",
         ]),
@@ -161,6 +166,7 @@ describe("3-Question Scaffolder (spec-to-pr, auto-detect, .env)", () => {
         "--repo",
         `file://${path.resolve(process.cwd())}`,
         "--frozen-lockfile",
+        "--unsafe-local",
         "--state-dir",
         stateDir,
       ]);
@@ -463,6 +469,8 @@ describe("factory watch Trigger Daemon", () => {
           "spec-to-pr",
           "--agent",
           "command",
+          "--sandbox",
+          "local",
           "--no-proxy",
           "--yes",
         ]),
@@ -495,6 +503,7 @@ describe("factory watch Trigger Daemon", () => {
         "Test auto resume",
         "--repo",
         `file://${path.resolve(process.cwd())}`,
+        "--unsafe-local",
         "--state-dir",
         stateDir,
       ]);
@@ -508,6 +517,7 @@ describe("factory watch Trigger Daemon", () => {
         "Looks good",
         "--workspace",
         targetDir,
+        "--unsafe-local",
         "--state-dir",
         stateDir,
       ]);
@@ -847,13 +857,14 @@ config:
     });
 
     try {
-      const rootRes = await fetch(`${srv.url}/`);
+      const authHeaders = { authorization: "Bearer secret-team-token" };
+      const rootRes = await fetch(`${srv.url}/`, { headers: authHeaders });
       assert.equal(rootRes.status, 200);
       const rootJson = (await rootRes.json()) as { service: string; endpoints: string[] };
       assert.equal(rootJson.service, "open-factory");
       assert.ok(rootJson.endpoints.includes("POST /api/runs"));
 
-      // Unauthenticated POST rejected fail-closed with 401
+      // Unauthenticated POST & GET rejected fail-closed with 401
       const unauth = await fetch(`${srv.url}/api/runs`, {
         method: "POST",
         headers: { "content-type": "application/json" },
@@ -866,7 +877,7 @@ config:
         method: "POST",
         headers: {
           "content-type": "application/json",
-          authorization: "Bearer secret-team-token",
+          ...authHeaders,
         },
         body: JSON.stringify({ prompt: "Build team API" }),
       });
@@ -875,12 +886,12 @@ config:
       assert.equal(status, "AWAITING_HUMAN");
 
       // Detail endpoint includes spec.md preview and OTLP trace endpoint returns valid resourceSpans
-      const detail = (await (await fetch(`${srv.url}/api/runs/${runId}`)).json()) as {
+      const detail = (await (await fetch(`${srv.url}/api/runs/${runId}`, { headers: authHeaders })).json()) as {
         previews: Record<string, string>;
       };
       assert.ok(detail.previews["spec.md"]?.includes("Team Server Spec"));
 
-      const otlp = (await (await fetch(`${srv.url}/api/runs/${runId}/otlp`)).json()) as {
+      const otlp = (await (await fetch(`${srv.url}/api/runs/${runId}/otlp`, { headers: authHeaders })).json()) as {
         resourceSpans: unknown[];
       };
       assert.equal(otlp.resourceSpans.length, 1);

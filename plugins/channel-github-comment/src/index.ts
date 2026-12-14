@@ -35,17 +35,21 @@ export interface GithubIssueCommentRecord {
   id: string | number;
   body: string;
   author?: { login?: string } | string;
+  authorAssociation?: string;
   createdAt?: string;
 }
+
+export const TRUSTED_GITHUB_ASSOCIATIONS = new Set(["OWNER", "MEMBER", "COLLABORATOR"]);
 
 export const MARKER_PREFIX = "<!-- open-factory:";
 
 /**
  * Renders a clean Markdown review comment for GitHub Issues / PRs with inline
  * artifact previews and slash-command reply instructions.
+ * Security: NEVER embeds `resumeToken` in the public GitHub comment body.
  */
 export function renderGithubApprovalComment(req: HumanApprovalPrompt): string {
-  const marker = `${MARKER_PREFIX}run=${req.runId}:token=${req.resumeToken}:step=${req.stepId} -->`;
+  const marker = `${MARKER_PREFIX}run=${req.runId}:step=${req.stepId} -->`;
   const lines: string[] = [
     marker,
     `### Open Factory Approval Required · \`${req.stepId}\``,
@@ -97,14 +101,21 @@ export function parseGithubApprovalReply(commentBody: string): ParsedSlashReply 
 }
 
 /**
- * Extracts `{ runId, resumeToken, stepId }` from an Open Factory prompt comment marker.
+ * Extracts `{ runId, stepId }` from an Open Factory prompt comment marker.
+ * Public comments intentionally never contain `resumeToken`.
  */
 export function extractApprovalMarker(
   commentBody: string,
-): { runId: string; resumeToken: string; stepId: string } | undefined {
-  const m = /<!-- open-factory:run=([^:\s]+):token=([^:\s]+):step=([^:\s]+) -->/.exec(commentBody);
-  if (!m) return undefined;
-  return { runId: m[1]!, resumeToken: m[2]!, stepId: m[3]! };
+): { runId: string; stepId: string } | undefined {
+  const modern = /<!-- open-factory:run=([^:\s]+):step=([^:\s]+) -->/.exec(commentBody);
+  if (modern) {
+    return { runId: modern[1]!, stepId: modern[2]! };
+  }
+  const legacy = /<!-- open-factory:run=([^:\s]+):token=[^:\s]+:step=([^:\s]+) -->/.exec(commentBody);
+  if (legacy) {
+    return { runId: legacy[1]!, stepId: legacy[2]! };
+  }
+  return undefined;
 }
 
 /**
@@ -132,7 +143,16 @@ export class GithubCommentHumanChannel implements HumanChannel {
       opts.issueNumber ??
       (process.env.GITHUB_ISSUE_NUMBER ? Number.parseInt(process.env.GITHUB_ISSUE_NUMBER, 10) : undefined);
     this.pollIntervalMs = opts.pollIntervalMs ?? 15_000;
-    this.allowedActors = opts.allowedActors ? new Set(opts.allowedActors.map((a) => a.toLowerCase())) : undefined;
+    const envAllowed = process.env.GITHUB_ALLOWED_ACTORS
+      ?.split(",")
+      .map((s) => s.trim().toLowerCase())
+      .filter(Boolean);
+    const actors = opts.allowedActors
+      ? opts.allowedActors.map((a) => a.toLowerCase())
+      : envAllowed && envAllowed.length > 0
+        ? envAllowed
+        : undefined;
+    this.allowedActors = actors ? new Set(actors) : undefined;
     this.execGh =
       opts.execGh ??
       (async (args: string[]) => {
@@ -177,12 +197,7 @@ export class GithubCommentHumanChannel implements HumanChannel {
     onResponse: (resp: HumanApprovalResponse) => Promise<void> | void,
   ): Promise<number> {
     let handled = 0;
-    const targets =
-      this.tracked.size > 0
-        ? Array.from(this.tracked.values())
-        : this.repo && this.issueNumber
-          ? [{ repo: this.repo, issueNumber: this.issueNumber, runId: "", resumeToken: "" }]
-          : [];
+    const targets = Array.from(this.tracked.values());
 
     for (const target of targets) {
       const raw = await this.execGh([
@@ -197,7 +212,7 @@ export class GithubCommentHumanChannel implements HumanChannel {
       const parsed = JSON.parse(raw) as { comments?: GithubIssueCommentRecord[] };
       const comments = parsed.comments ?? [];
 
-      let latestMarker: { runId: string; resumeToken: string; stepId: string } | undefined;
+      let latestMarker: { runId: string; stepId: string } | undefined;
       for (const c of comments) {
         const marker = extractApprovalMarker(c.body);
         if (marker) {
@@ -205,24 +220,32 @@ export class GithubCommentHumanChannel implements HumanChannel {
           continue;
         }
         if (!latestMarker) continue;
-        if (target.resumeToken && latestMarker.resumeToken !== target.resumeToken) continue;
+        if (latestMarker.runId !== target.runId) continue;
 
         const cid = String(c.id);
         if (this.processedCommentIds.has(cid)) continue;
 
         const actor = typeof c.author === "string" ? c.author : c.author?.login;
-        if (this.allowedActors && (!actor || !this.allowedActors.has(actor.toLowerCase()))) {
-          continue;
+        // Fail-closed authorization: require explicit allowedActors OR trusted repo role (OWNER/MEMBER/COLLABORATOR)
+        if (this.allowedActors) {
+          if (!actor || !this.allowedActors.has(actor.toLowerCase())) {
+            continue;
+          }
+        } else {
+          const assoc = c.authorAssociation?.toUpperCase() ?? "";
+          if (!TRUSTED_GITHUB_ASSOCIATIONS.has(assoc)) {
+            continue;
+          }
         }
 
         const reply = parseGithubApprovalReply(c.body);
         if (!reply) continue;
 
         this.processedCommentIds.add(cid);
-        this.tracked.delete(latestMarker.resumeToken);
+        this.tracked.delete(target.resumeToken);
         await onResponse({
-          runId: latestMarker.runId,
-          resumeToken: latestMarker.resumeToken,
+          runId: target.runId,
+          resumeToken: target.resumeToken,
           decision: reply.decision,
           text: reply.text,
           actor,

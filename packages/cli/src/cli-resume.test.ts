@@ -68,6 +68,7 @@ config:
       path.join(dir, "task.json"),
       "--state-dir",
       stateDir,
+      "--unsafe-local",
     ]);
     assert.equal(runCode, 0);
 
@@ -87,6 +88,7 @@ config:
       "--approve",
       "--state-dir",
       stateDir,
+      "--unsafe-local",
     ]);
     assert.equal(resumeCode, 0);
 

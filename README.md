@@ -7,6 +7,7 @@
 *Wrap, don't replace.* Orchestrate coding agents, isolated sandboxes, out-of-band holdout verifiers, cryptographic SLSA/agent-trace ledgers, and central security gates from declarative YAML or TypeScript.
 
 [![CI](https://github.com/open-factory-dev/open-factory/actions/workflows/ci.yml/badge.svg)](https://github.com/open-factory-dev/open-factory/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 [![Node.js](https://img.shields.io/badge/node-%3E%3D22.0.0-brightgreen.svg)](https://nodejs.org/)
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.7-3178c6.svg)](https://www.typescriptlang.org/)
 [![Status](https://img.shields.io/badge/status-v1.0-brightgreen.svg)](#roadmap)
@@ -187,13 +188,13 @@ npm run factory -- watch -f ./my-factory/factory.yaml --repo ./my-app --prevent-
 ```
 
 ### 1. Offline CVE Maintenance Demo (~100ms, zero API keys)
-Demonstrates `factory.lock` verification, bounded repair loops (iteration 1 fails out-of-band holdout → sanitized feedback → iteration 2 passes), SLSA L3 Ed25519 attestations, fail-closed `Gate` enforcement, and mid-workflow `replay`:
+Demonstrates `factory.lock` verification, bounded repair loops (iteration 1 fails out-of-band holdout → count-only feedback → iteration 2 passes), Ed25519 attestations, fail-closed `Gate` enforcement, and mid-workflow `replay`. Because this demo uses `driver: local` (SLSA L0, untrusted host process), pass `--unsafe-local`:
 
 ```bash
 npm run factory -- run \
   -f examples/cve-maintenance-pack/factory.yaml \
   -t examples/cve-maintenance-pack/task.json \
-  --frozen-lockfile
+  --frozen-lockfile --unsafe-local
 
 # Inspect signed Ed25519 attestations, step history, and Gate verdict
 npm run factory -- runs
@@ -202,38 +203,38 @@ npm run factory -- inspect <RUN_ID>
 # Mid-workflow replay (skips upstream `implement`, reuses cached sha256 artifacts)
 npm run factory -- replay <RUN_ID> \
   --from build-and-scan \
-  --workspace examples/cve-maintenance-pack
+  --workspace examples/cve-maintenance-pack --unsafe-local
 ```
 
 ### 2. Real Bugfix Loop with Claude Code (`claude` CLI)
-Snapshots [`examples/real-bugfix-factory/sample-app`](./examples/real-bugfix-factory/sample-app) into an immutable `git bundle`, invokes `claude` to fix 3 bugs in `pricing.mjs`, applies the real `git diff` in an isolated out-of-band `Verifier` running hidden `node --test` holdout checks, signs the `Ledger`, checks the `Gate`, and emits a verified PR + `.patch`:
+Snapshots [`examples/real-bugfix-factory/sample-app`](./examples/real-bugfix-factory/sample-app) into an immutable `git bundle`, invokes `claude` to fix 3 bugs in `pricing.mjs`, applies the real `git diff` in an isolated Docker holdout `Verifier` (or `--unsafe-local` on host without Docker) running hidden `node --test` checks via JUnit XML (`expectedTests: 4`, count-only feedback), signs the `Ledger`, checks the `Gate`, and emits a PR + `.patch`:
 
 ```bash
 FACTORY_AGENT=claude npm run factory -- run \
   -f examples/real-bugfix-factory/factory.yaml \
   -t examples/real-bugfix-factory/task.json \
-  --repo examples/real-bugfix-factory/sample-app
+  --repo examples/real-bugfix-factory/sample-app --unsafe-local
 ```
 
 *(Using a `claude.ai` subscription login while a stale `ANTHROPIC_API_KEY` is in your env? Prefix with `env -u ANTHROPIC_API_KEY -u ANTHROPIC_AUTH_TOKEN`.)*
 
 ### 3. Read-Only Plan → Human Approval → Implement (`--prompt` / `--issue`)
-Runs `--mode plan` (read-only), parks the run at **zero compute** for you to review `plan.md`, then resumes into coding and out-of-band verification:
+Runs read-only planning, parks the run at **zero compute** for you to review `plan.md`, then resumes into coding and out-of-band verification:
 
 ```bash
 # Start from an inline --prompt (or --issue 42 via gh CLI)
 FACTORY_AGENT=claude npm run factory -- run \
   -f examples/plan-and-implement-factory/factory.yaml \
   --prompt "Fix quantity, coupon bounds, and currency rounding in pricing.mjs" \
-  --repo examples/real-bugfix-factory/sample-app
+  --repo examples/real-bugfix-factory/sample-app --unsafe-local
 
 # Resume after reviewing the generated plan
 npm run factory -- resume <RUN_ID> --token <RESUME_TOKEN> --approve \
-  --workspace examples/plan-and-implement-factory
+  --workspace examples/plan-and-implement-factory --unsafe-local
 ```
 
-### 4. Hermetic Docker Container Sandbox (`--network=none`, SLSA L3)
-With Docker running locally:
+### 4. Hermetic Docker Container Sandbox (`--network=none`, SLSA L2)
+With Docker running locally (runs non-root, `--network=none`, `--read-only`, `--cap-drop=ALL`; SLSA L2 with local signing key, L3 requires an external isolated signer/KMS):
 
 ```bash
 docker build -t open-factory-docker-worker:local examples/docker-isolated-factory
@@ -250,7 +251,7 @@ npm run factory -- run \
 
 | Agent (`FACTORY_AGENT`) | CLI Invoked | Access Modes | Usage & Trace Captured | Auth / Env Vars |
 | :--- | :--- | :--- | :--- | :--- |
-| **`claude`** *(default)* | `claude -p --output-format json` | Read-only (`Read,Glob,Grep` when `outputs: [spec\|plan\|review\|...]`) & Repo-edit (`acceptEdits` when `outputs: [changes]`) | Exact `model`, `promptHash`, `num_turns`, input/output tokens, `costUsd` | `claude.ai` login, `ANTHROPIC_API_KEY`, Bedrock/Vertex (`ANTHROPIC_*`, `CLAUDE_*`, `AWS_*`, `VERTEX_*`) |
+| **`claude`** *(default)* | `claude -p --output-format json` | Read-only (`Read,Glob,Grep` when `outputs: [spec\|plan\|review\|...]`) & Repo-edit (`acceptEdits` when `outputs: [changes]`) | Exact `model`, `promptHash`, `num_turns`, input/output tokens, `costUsd` | `claude.ai` login, `ANTHROPIC_API_KEY`, or Control-Plane LLM Proxy (`--proxy`). Cloud credentials (`AWS_*`, `GOOGLE_*`, `VERTEX_*`, `CLAUDE_*`) are stripped from sandboxes |
 | **`codex`** | `codex exec` | Read-only & Repo-edit (`--full-auto`) | `model`, `promptHash`, changed files | `OPENAI_API_KEY` / Codex login |
 | **`gemini`** | `gemini -p` | Read-only & Repo-edit | `model`, `promptHash`, changed files | `GEMINI_API_KEY` / Gemini login |
 | **`command`** | `/bin/sh -c "$FACTORY_AGENT_CMD"` | Read-only & Repo-edit | Optional last-line JSON `{ model, toolCalls, costUsd }` + `promptHash` | Any custom script, local Ollama wrapper, or deterministic test harness |
@@ -266,14 +267,14 @@ Every integration lives behind a narrow **Service Provider Interface (SPI)** def
 
 | Package | SPI Contract | Driver / Binary Name | What It Does |
 | :--- | :--- | :--- | :--- |
-| [`@open-factory/sandbox-docker`](./plugins/sandbox-docker) | `SandboxDriver` | `docker`, `local` | Hardened rootless Docker (`--network=none`, `--cap-drop=ALL`, `--security-opt=no-new-privileges`, `--read-only`, `--user uid:gid`, RO/RW mounts) + fast local dev driver resolving `PATH` binaries and scripts |
-| [`@open-factory/sandbox-firecracker`](./plugins/sandbox-firecracker) | `SandboxDriver` | `firecracker` | Hardware-virtualized KVM microVM driver speaking Firecracker's Unix socket API with `sandbox.snapshot` warm-snapshot capture |
+| [`@open-factory/sandbox-docker`](./plugins/sandbox-docker) | `SandboxDriver` | `docker`, `local` | Hardened non-root Docker (`--network=none`, `--cap-drop=ALL`, `--security-opt=no-new-privileges`, `--read-only`, non-root `--user`, RO/RW mounts) + opt-in `--unsafe-local` host dev driver (`SLSA L0`) |
+| [`@open-factory/sandbox-firecracker`](./plugins/sandbox-firecracker) | `SandboxDriver` | `firecracker` | **Experimental** Linux KVM microVM driver speaking Firecracker's Unix socket API + warm snapshots (requires custom `vsockExecCommand` guest runner for `exec`) |
 | [`@open-factory/worker-oci`](./plugins/worker-oci) | Worker OCI Contract | `/factory/{in,out,trace.json}` | Zero-SDK container filesystem contract & trace schema validator |
 | [`@open-factory/worker-coding-agent`](./plugins/worker-coding-agent) | Worker CLI | `open-factory-coding-agent` | Multi-harness coding & read-only spec/plan/review worker (`claude`, `codex`, `gemini`, `command`) with live streaming logs, automatic read-only vs. repo-edit inference, and `trace.json` |
 | [`@open-factory/worker-mcp`](./plugins/worker-mcp) | MCP Bridge CLI | `open-factory-mcp-worker` | Runs any standard Model Context Protocol (MCP) stdio server tool as a hermetic `work` step with `{{task.*}}` interpolation |
 | [`@open-factory/channel-github-comment`](./plugins/channel-github-comment) | `HumanChannel` | `github-comment` | Zero-app bidirectional GitHub Issue/PR comment approval channel via `gh` CLI (inline `spec.md` preview + `/approve`, `/revise`, `/reject` replies) |
 | [`@open-factory/worker-slack-approval`](./plugins/worker-slack-approval) | `HumanChannel` & `WorkerDriver` | `slack-approval` | Bidirectional Slack Block Kit approval channel with inline previews, Approve/Revise/Reject buttons, and zero-ngrok Socket Mode `listen()` |
-| [`@open-factory/verifier-testcontainers`](./plugins/verifier-testcontainers) | `VerifierDriver` | `testcontainers` | Out-of-band grading harness: clones `repo.bundle` separately, applies `changes.patch`, runs optional `setupCommand`, executes unseen holdout tests, and sanitizes failure feedback |
+| [`@open-factory/verifier-testcontainers`](./plugins/verifier-testcontainers) | `VerifierDriver` | `testcontainers` | Out-of-band Docker-isolated holdout grading harness (note: invokes `docker run` directly rather than Testcontainers SDK): clones `repo.bundle` separately, applies `changes.patch`, executes unseen holdout tests in a `--network=none --read-only` non-root container, enforces `expectedTests` via nonce JUnit XML, and returns count-only feedback by default |
 | [`@open-factory/gate-opa-wasm`](./plugins/gate-opa-wasm) | `GateEvaluator` | `opa-wasm` | Pure sub-millisecond WebAssembly OPA evaluator (`@open-policy-agent/opa-wasm`) with `sha256` caching and fail-closed verdicts |
 | [`@open-factory/publisher-github-pr`](./plugins/publisher-github-pr) | `PublisherDriver` | `github-pr` | Opens live GitHub PRs via authenticated **`gh` CLI** (or `GITHUB_TOKEN` REST API), pushing branches from an isolated temp clone so your working tree is never touched; defaults to inspectable dry-run markdown + `.patch` |
 | [`@open-factory/publisher-notify`](./plugins/publisher-notify) | `PublisherDriver` | `notify` | Sends verified completion summaries (SLSA level, attestation count, artifact digests) to Slack Block Kit or any HTTP webhook; defaults to local dry-run JSON receipt |
@@ -465,8 +466,21 @@ open-factory/
 
 ---
 
-## 🤝 Contributing
+## 🔐 Security Model & Honest Guarantees
+
+- **Docker-first isolation (`--unsafe-local` required for host):** `factory init` defaults to `driver: docker`. Running `driver: local` or host-mode verification requires explicitly passing `--unsafe-local` and produces **SLSA L0 (untrusted)** provenance.
+- **Honest SLSA Build Levels:** Derived strictly from verified runtime capabilities—never from YAML config alone: `local` = **L0**, isolated container/VM with allowlist = **L1**, isolated container/VM with `egress: deny-all` = **L2**. **SLSA L3** requires an isolated external signer/KMS off the build host (`isolatedSigner: true`). Sigstore v0.3 DSSE export uses a local Ed25519 key (no Rekor transparency log yet).
+- **Tamper-resistant holdout grading:** Git-patch verification runs inside an isolated `--network=none --read-only --cap-drop=ALL --user 10001:10001` Docker container, validates structured JUnit XML written to a randomized nonce path against `expectedTests` (defaulting to `0` fail-closed—never trusting exit code alone), and defaults to `feedbackMode: "count"` so hidden assertion values never leak back to the agent.
+- **Fail-closed Gates & Control-Plane Truth:** When policy gates are loaded, a publisher matching 0 gates is **DENIED** (relabeling or dropping `requireGates` cannot bypass loaded gates). Worker-produced `vuln-summary.json` is signed as untrusted `worker-claim/v1`—never as control-plane `vuln-summary/v1`. Unverified PRs are titled `(Unverified)`.
+- **Hardened Approvals & API:** `factory serve --api-token` enforces constant-time Bearer auth on every route except `GET /health` and never returns `resumeToken` in API responses. Resume tokens are 128-bit random values compared in constant time. `github-comment` never embeds `resumeToken` in public comments and requires explicit `allowedActors` or `OWNER`/`MEMBER`/`COLLABORATOR` role.
+- **Red-Team Regression Suite:** [`packages/cli/src/redteam.test.ts`](./packages/cli/src/redteam.test.ts) runs automated adversarial tests (exit cheat, host isolation, feedback leak, SLSA L3 spoof, gate relabel dodge, token read, unauthorized commenter, secret env leak, worker claim spoofing, `egressAllowlist` rejection) on every `npm test`.
+
+---
+
+## 🤝 Contributing & License
 
 1. Fork the repo and create a feature branch.
-2. Run `npm run build && npm test` before opening a PR (CI also runs live hardened Docker sandbox tests on `ubuntu-latest`).
+2. Run `npm run build && npm test` before opening a PR (includes the full red-team security regression suite).
 3. Keep the Control Plane (`packages/core`) strictly vendor- and agent-agnostic—all tool integrations belong in `plugins/` behind SPI contracts.
+
+Released under the [MIT License](./LICENSE).

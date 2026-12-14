@@ -138,6 +138,10 @@ export interface VerifyRequest {
   artifactPaths: Record<string, string>;
   timeoutMs?: number;
   signal?: AbortSignal;
+  /** Docker image to run holdout verification inside (enforces --network=none, --read-only, non-root). */
+  sandboxImage?: string;
+  /** Must be explicitly true to allow running holdout verification directly on the host. */
+  allowHostExecution?: boolean;
 }
 
 export interface EvalResult {
@@ -146,6 +150,8 @@ export interface EvalResult {
   metrics: Record<string, number>;
   reportOutputs?: Array<{ name: string; content: Buffer; mediaType: string }>;
   sanitizedFeedback: string;
+  /** True only when candidate code was graded inside an isolated container/VM sandbox (never host). */
+  isolated?: boolean;
 }
 
 export interface VerifierDriver {

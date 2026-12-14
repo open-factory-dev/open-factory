@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { randomBytes } from "node:crypto";
 import {
   SPI_VERSION,
   type ArtifactRef,
@@ -411,7 +411,7 @@ export class SlackApprovalWorkerDriver implements WorkerDriver {
 
   async execute(req: WorkerExecuteRequest): Promise<WorkerResult> {
     const start = Date.now();
-    const resumeToken = `slack_${randomUUID().slice(0, 12)}`;
+    const resumeToken = `slack_${randomBytes(16).toString("hex")}`;
     const payload = buildSlackApprovalBlocks({
       runId: req.runId,
       stepId: req.stepId,

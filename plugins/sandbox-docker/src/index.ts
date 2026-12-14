@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdir, rm } from "node:fs/promises";
+import { chmod, mkdir, rm } from "node:fs/promises";
 import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
@@ -125,11 +125,14 @@ export function buildDockerRunArgs(params: {
   user?: string;
 }): string[] {
   const { containerName, image, inputDir, outputDir, config, env, command, user } = params;
+  const hostUid = typeof process.getuid === "function" ? process.getuid() : undefined;
+  const hostGid = typeof process.getgid === "function" ? process.getgid() : undefined;
+  // Never run untrusted containers as root (uid 0); fall back to unprivileged 10001:10001
   const effectiveUser =
     user ??
-    (typeof process.getuid === "function" && typeof process.getgid === "function"
-      ? `${process.getuid()}:${process.getgid()}`
-      : undefined);
+    (hostUid !== undefined && hostGid !== undefined && hostUid !== 0
+      ? `${hostUid}:${hostGid}`
+      : "10001:10001");
 
   const args: string[] = [
     "run",
@@ -190,6 +193,7 @@ export class DockerSandboxDriver implements SandboxDriver {
     spiVersion: SPI_VERSION,
     name: "docker",
     capabilities: [
+      "sandbox.docker-isolated",
       "sandbox.egress-deny-all",
       "sandbox.oci-contract",
       "sandbox.hardened-container",
@@ -221,6 +225,11 @@ export class DockerSandboxDriver implements SandboxDriver {
     const image = req.workerRef.startsWith("oci://")
       ? normalizeOciImageRef(req.workerRef)
       : req.handle.image;
+
+    // If host process runs as root (e.g. CI container), ensure non-root container user (10001) can write to outputDir
+    if (typeof process.getuid === "function" && process.getuid() === 0) {
+      await chmod(req.outputDir, 0o777).catch(() => undefined);
+    }
 
     const args = buildDockerRunArgs({
       containerName,
@@ -355,14 +364,11 @@ export class LocalProcessSandboxDriver implements SandboxDriver {
     const allowEgress = cfg?.egress === "allowlist";
     const passthroughEnv: Record<string, string> = {};
     if (allowEgress) {
+      // Never forward host cloud/account credentials (AWS_, GOOGLE_, VERTEX_, CLAUDE_) into sandboxes.
       const allowedPrefixes = [
         "ANTHROPIC_",
-        "CLAUDE_",
         "OPENAI_",
         "GEMINI_",
-        "GOOGLE_",
-        "VERTEX_",
-        "AWS_",
         "FACTORY_",
         "XDG_",
         "LC_",

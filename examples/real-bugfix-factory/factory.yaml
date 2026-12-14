@@ -9,9 +9,7 @@ config:
   sandboxes:
     agent-box:
       driver: local
-      egress: allowlist # allows coding agent CLI (claude/codex/gemini) to reach LLM API until v0.5 proxy
-      egressAllowlist:
-        - api.anthropic.com
+      egress: allowlist # allows coding agent CLI (claude/codex/gemini) to reach LLM API (use --proxy to keep keys out of sandbox)
       image: oci://ghcr.io/open-factory-dev/sandboxes/node-22-claude:v0.1
 
   workflow:
@@ -22,7 +20,7 @@ config:
       - id: implement
         kind: work
         sandbox: agent-box
-        worker: ../../plugins/worker-coding-agent/dist/bin.js
+        worker: open-factory-coding-agent
         inputs: [task, repo]
         outputs: [changes]
 

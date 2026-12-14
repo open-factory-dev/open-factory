@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { randomUUID, timingSafeEqual } from "node:crypto";
 import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
@@ -7,6 +7,7 @@ import {
   buildOtlpTracePayload,
   exportOtlpTraceHttp,
   type EngineEvent,
+  type RunRecord,
   type WorkflowEngine,
 } from "@open-factory/core";
 
@@ -18,6 +19,8 @@ export interface TeamServerOptions {
   port?: number;
   apiToken?: string;
   otlpEndpoint?: string;
+  allowUnsafeLocal?: boolean;
+  requireIsolatedRuntime?: boolean;
   onLog?: (msg: string) => void;
 }
 
@@ -51,7 +54,17 @@ function sendJson(res: ServerResponse, status: number, payload: unknown): void {
 function isAuthorized(req: IncomingMessage, apiToken?: string): boolean {
   if (!apiToken) return true;
   const auth = req.headers.authorization ?? "";
-  return auth === `Bearer ${apiToken}`;
+  const expected = `Bearer ${apiToken}`;
+  const a = Buffer.from(auth, "utf8");
+  const b = Buffer.from(expected, "utf8");
+  if (a.length !== b.length) return false;
+  return timingSafeEqual(a, b);
+}
+
+/** Never expose approval credentials (`resumeToken`) over API responses. */
+function sanitizeRunForApi(run: RunRecord): Omit<RunRecord, "resumeToken"> {
+  const { resumeToken: _omit, ...safe } = run;
+  return safe;
 }
 
 /**
@@ -91,6 +104,17 @@ export async function startTeamServer(opts: TeamServerOptions): Promise<TeamServ
   const server: Server = createServer(async (req, res) => {
     const url = new URL(req.url ?? "/", `http://${host}`);
 
+    if (req.method === "GET" && url.pathname === "/health") {
+      sendJson(res, 200, { ok: true, factory: factoryName, version: "1.0.0" });
+      return;
+    }
+
+    // Require Bearer auth on EVERY route (GET and POST) whenever apiToken is configured.
+    if (!isAuthorized(req, opts.apiToken)) {
+      sendJson(res, 401, { error: "Unauthorized: missing or invalid Bearer token" });
+      return;
+    }
+
     if (req.method === "GET" && url.pathname === "/") {
       sendJson(res, 200, {
         service: "open-factory",
@@ -110,11 +134,6 @@ export async function startTeamServer(opts: TeamServerOptions): Promise<TeamServ
       return;
     }
 
-    if (req.method === "GET" && url.pathname === "/health") {
-      sendJson(res, 200, { ok: true, factory: factoryName, version: "1.0.0" });
-      return;
-    }
-
     if (req.method === "GET" && url.pathname === "/api/events") {
       res.writeHead(200, {
         "content-type": "text/event-stream",
@@ -129,7 +148,7 @@ export async function startTeamServer(opts: TeamServerOptions): Promise<TeamServ
 
     if (req.method === "GET" && url.pathname === "/api/runs") {
       const limit = Number.parseInt(url.searchParams.get("limit") ?? "50", 10) || 50;
-      const runs = opts.engine.store.listRuns(limit);
+      const runs = opts.engine.store.listRuns(limit).map(sanitizeRunForApi);
       sendJson(res, 200, { runs });
       return;
     }
@@ -174,7 +193,7 @@ export async function startTeamServer(opts: TeamServerOptions): Promise<TeamServ
           }
         }
       }
-      sendJson(res, 200, { run, steps, ledger, gates, publications, previews });
+      sendJson(res, 200, { run: sanitizeRunForApi(run), steps, ledger, gates, publications, previews });
       return;
     }
 
@@ -211,6 +230,8 @@ export async function startTeamServer(opts: TeamServerOptions): Promise<TeamServ
             repoPath: body.repo ?? opts.defaultRepoPath,
             channelOverride: body.channel,
             enableProxy: body.enableProxy,
+            allowUnsafeLocal: opts.allowUnsafeLocal,
+            requireIsolatedRuntime: opts.requireIsolatedRuntime,
             onEvent: (ev) => {
               broadcast(ev);
               log(`[serve | ${ev.runId}] ${ev.message}`);
@@ -226,7 +247,6 @@ export async function startTeamServer(opts: TeamServerOptions): Promise<TeamServ
           sendJson(res, 200, {
             runId: summary.run.id,
             status: summary.run.status,
-            resumeToken: summary.run.resumeToken,
             gateVerdict: summary.gateVerdict,
           });
         } else {
@@ -272,6 +292,8 @@ export async function startTeamServer(opts: TeamServerOptions): Promise<TeamServ
           revise: decision === "revise",
           feedback: body.feedback,
           responsePayload: body.response ?? body.answer,
+          allowUnsafeLocal: opts.allowUnsafeLocal,
+          requireIsolatedRuntime: opts.requireIsolatedRuntime,
           onEvent: (ev) => {
             broadcast(ev);
             log(`[serve | ${ev.runId}] ${ev.message}`);
@@ -281,7 +303,6 @@ export async function startTeamServer(opts: TeamServerOptions): Promise<TeamServ
         sendJson(res, 200, {
           runId: summary.run.id,
           status: summary.run.status,
-          resumeToken: summary.run.resumeToken,
           gateVerdict: summary.gateVerdict,
         });
       } catch (err) {

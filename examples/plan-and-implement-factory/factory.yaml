@@ -12,8 +12,6 @@ config:
     agent-box:
       driver: local
       egress: allowlist
-      egressAllowlist:
-        - api.anthropic.com
       image: oci://ghcr.io/open-factory-dev/sandboxes/node-22-claude:v0.1
 
   workflow:

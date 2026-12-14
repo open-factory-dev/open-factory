@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
@@ -142,14 +142,20 @@ export class ManualApprovalWorkerDriver implements WorkerDriver {
       outputs: [],
       trace: { workerId: "manual-approval", exitCode: 0 },
       usage: { durationMs: 0, metering: "worker-reported" as const },
-      resumeToken: `approve_${randomUUID().slice(0, 10)}`,
+      resumeToken: `approve_${randomBytes(16).toString("hex")}`,
       summary: { prompt: req.prompt ?? "Manual approval required" },
     };
   }
 }
 
-function createDefaultPlugins(stateDir: string, workspaceRoot: string): ControlPlanePlugins {
-  const verifier = new TestcontainersVerifierDriver();
+function createDefaultPlugins(
+  stateDir: string,
+  workspaceRoot: string,
+  opts: { requireDockerVerifier?: boolean } = {},
+): ControlPlanePlugins {
+  const verifier = new TestcontainersVerifierDriver({
+    requireDocker: opts.requireDockerVerifier ?? true,
+  });
   const manualApprover = new ManualApprovalWorkerDriver();
   const slackApprover = new SlackApprovalWorkerDriver();
   return {
@@ -575,7 +581,10 @@ export async function runCli(argv: string[]): Promise<number> {
       : await generateLockfile(factory, { baseDir });
     const ir = compileToCanonicalIR(factory, gates, lock);
 
-    const plugins = createDefaultPlugins(stateDir, baseDir);
+    const allowUnsafeLocal = Boolean(flags["unsafe-local"]);
+    const plugins = createDefaultPlugins(stateDir, baseDir, {
+      requireDockerVerifier: !allowUnsafeLocal,
+    });
     const gateBroker = new GateBroker([
       new BuiltinGateEvaluator(),
       new OpaWasmGateEvaluator(baseDir),
@@ -614,6 +623,8 @@ export async function runCli(argv: string[]): Promise<number> {
       port,
       apiToken,
       otlpEndpoint,
+      allowUnsafeLocal,
+      requireIsolatedRuntime: true,
     });
 
     console.log(`\n◆ Open Factory Control Plane Server running at ${srv.url}`);
@@ -657,7 +668,10 @@ export async function runCli(argv: string[]): Promise<number> {
       : await generateLockfile(factory, { baseDir });
     const ir = compileToCanonicalIR(factory, gates, lock);
 
-    const plugins = createDefaultPlugins(stateDir, baseDir);
+    const allowUnsafeLocal = Boolean(flags["unsafe-local"]);
+    const plugins = createDefaultPlugins(stateDir, baseDir, {
+      requireDockerVerifier: !allowUnsafeLocal,
+    });
     const gateBroker = new GateBroker([
       new BuiltinGateEvaluator(),
       new OpaWasmGateEvaluator(baseDir),
@@ -687,6 +701,8 @@ export async function runCli(argv: string[]): Promise<number> {
       stateDir,
       channelOverride: typeof flags.channel === "string" ? flags.channel : undefined,
       enableProxy: Boolean(flags.proxy),
+      allowUnsafeLocal,
+      requireIsolatedRuntime: true,
       port,
       preventSleep: Boolean(flags["prevent-sleep"]),
     });
@@ -989,8 +1005,17 @@ export async function runCli(argv: string[]): Promise<number> {
       lock = await generateLockfile(factory, { baseDir });
     }
 
+    const allowUnsafeLocal = Boolean(flags["unsafe-local"]);
+    if (allowUnsafeLocal) {
+      console.warn(
+        `${ui.yellow("!")} --unsafe-local enabled: local sandboxes/verifiers run directly on the host (SLSA L0, untrusted).`,
+      );
+    }
+
     const ir = compileToCanonicalIR(factory, gates, lock);
-    const plugins = createDefaultPlugins(stateDir, baseDir);
+    const plugins = createDefaultPlugins(stateDir, baseDir, {
+      requireDockerVerifier: !allowUnsafeLocal,
+    });
     const gateBroker = new GateBroker([
       new BuiltinGateEvaluator(),
       new OpaWasmGateEvaluator(baseDir),
@@ -1020,6 +1045,8 @@ export async function runCli(argv: string[]): Promise<number> {
         repoPath,
         enableProxy,
         channelOverride,
+        allowUnsafeLocal,
+        requireIsolatedRuntime: true,
       });
       const meteredByProxy = enableProxy || Boolean(ir.factory.config.workflow.budget?.enforceProxyMetering);
       console.log(`\nRun ${summary.run.id}: ${summary.run.status}`);
@@ -1070,7 +1097,10 @@ export async function runCli(argv: string[]): Promise<number> {
         : process.cwd();
     await loadDotEnv(workspaceRoot);
 
-    const plugins = createDefaultPlugins(stateDir, workspaceRoot);
+    const allowUnsafeLocal = Boolean(flags["unsafe-local"]);
+    const plugins = createDefaultPlugins(stateDir, workspaceRoot, {
+      requireDockerVerifier: !allowUnsafeLocal,
+    });
     const gateBroker = new GateBroker([
       new BuiltinGateEvaluator(),
       new OpaWasmGateEvaluator(workspaceRoot),
@@ -1225,6 +1255,8 @@ export async function runCli(argv: string[]): Promise<number> {
         responsePayload,
         revise: wantsRevise,
         feedback: reviseFeedback,
+        allowUnsafeLocal,
+        requireIsolatedRuntime: true,
       });
       console.log(`\nResumed Run ${summary.run.id}: ${summary.run.status}`);
       console.log(`  Gate Verdict:        ${summary.gateVerdict}`);
@@ -1280,7 +1312,10 @@ export async function runCli(argv: string[]): Promise<number> {
         : process.cwd();
     await loadDotEnv(workspaceRoot);
 
-    const plugins = createDefaultPlugins(stateDir, workspaceRoot);
+    const allowUnsafeLocal = Boolean(flags["unsafe-local"]);
+    const plugins = createDefaultPlugins(stateDir, workspaceRoot, {
+      requireDockerVerifier: !allowUnsafeLocal,
+    });
     const gateBroker = new GateBroker([
       new BuiltinGateEvaluator(),
       new OpaWasmGateEvaluator(workspaceRoot),
@@ -1310,6 +1345,8 @@ export async function runCli(argv: string[]): Promise<number> {
       const summary = await engine.replay(sourceRunId, fromStep, {
         onEvent: printEvent,
         enableProxy: Boolean(flags.proxy),
+        allowUnsafeLocal,
+        requireIsolatedRuntime: true,
       });
       console.log(`\nReplay Run ${summary.run.id}: ${summary.run.status}`);
       console.log(`  Replayed From:       ${sourceRunId} @ ${fromStep}`);

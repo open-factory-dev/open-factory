@@ -10,17 +10,17 @@ spec:
   engine: builtin
   requiredPredicates:
     - https://slsa.dev/provenance/v1
-    - https://factory.oss/vuln-summary/v1
+    - https://factory.oss/agent-trace/v1
   rules:
-    - id: require-slsa-l3
+    - id: require-slsa-l2
       field: ledger.slsaBuildLevel
       op: ">="
-      value: 3
-      message: "Must run inside a deny-all egress Sandbox (SLSA Build Level 3)"
+      value: 2
+      message: "Must run inside an isolated deny-all egress container (SLSA Build Level >= 2; L3 requires an external isolated signer)"
       onFail: DENY
-    - id: zero-critical-vulns
-      field: ledger.summaries.sbom.criticalVulns
-      op: "=="
-      value: 0
-      message: "Zero critical vulnerabilities allowed"
+    - id: signed-ledger
+      field: ledger.verifiedSignerCount
+      op: ">="
+      value: 1
+      message: "At least one verified Control Plane attestation is required"
       onFail: DENY

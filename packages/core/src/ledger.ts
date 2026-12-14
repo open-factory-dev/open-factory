@@ -179,8 +179,33 @@ export class LedgerSigner {
     });
   }
 
+  /**
+   * Signs an untrusted worker self-report under `worker-claim/v1` so security Gates
+   * can distinguish untrusted worker claims from authoritative Control-Plane facts.
+   */
+  signWorkerClaim(
+    runId: string,
+    stepId: string,
+    artifacts: ArtifactRef[],
+    claimType: string,
+    claim: Record<string, unknown>,
+  ): SignedAttestation {
+    return this.signStatement(runId, stepId, {
+      _type: IN_TOTO_STATEMENT_TYPE,
+      subject: this.artifactsToSubjects(artifacts),
+      predicateType: PREDICATE_TYPES.WORKER_CLAIM_V1,
+      predicate: {
+        runId,
+        stepId,
+        claimType,
+        untrustedWorkerReport: true,
+        claim,
+      },
+    });
+  }
+
   buildSummaryView(runId: string, attestations: SignedAttestation[]): LedgerSummaryView {
-    let slsaBuildLevel = 0;
+    let minSlsaLevel: number | undefined;
     let verifiedSignerCount = 0;
     const predicateTypes = new Set<string>();
     const summaries: LedgerSummaryView["summaries"] = {};
@@ -195,7 +220,7 @@ export class LedgerSigner {
       if (att.statement.predicateType === PREDICATE_TYPES.SLSA_PROVENANCE_V1) {
         const pred = att.statement.predicate as unknown as SlsaProvenancePredicate;
         const level = pred.runDetails?.builder?.slsaBuildLevel ?? 0;
-        if (level > slsaBuildLevel) slsaBuildLevel = level;
+        minSlsaLevel = minSlsaLevel === undefined ? level : Math.min(minSlsaLevel, level);
       }
 
       if (att.statement.predicateType === PREDICATE_TYPES.EVAL_SUMMARY_V1) {
@@ -220,7 +245,7 @@ export class LedgerSigner {
 
     return {
       runId,
-      slsaBuildLevel,
+      slsaBuildLevel: minSlsaLevel ?? 0,
       verifiedSignerCount,
       predicateTypes: Array.from(predicateTypes),
       summaries,

@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { mkdir, readdir, readFile, rm, stat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -63,6 +63,24 @@ export interface RunOptions {
   enableProxy?: boolean;
   /** Override the channel/worker used for `approve` steps (e.g., swap slack-approval -> manual-approval). */
   channelOverride?: string;
+  /** Opt in to running untrusted local-process sandboxes/verifiers on the host (SLSA L0, untrusted). */
+  allowUnsafeLocal?: boolean;
+  /** Fail closed if a step uses an unisolated host sandbox (`driver: local`) without `allowUnsafeLocal`. */
+  requireIsolatedRuntime?: boolean;
+  /** True only when attestation signing runs in an isolated signer/KMS separate from the build host (enables SLSA L3). */
+  isolatedSigner?: boolean;
+}
+
+function generateResumeToken(prefix = "approve"): string {
+  return `${prefix}_${randomBytes(16).toString("hex")}`;
+}
+
+function safeTokenEquals(expected: string | undefined, actual: string): boolean {
+  if (!expected || !actual) return false;
+  const a = Buffer.from(expected, "utf8");
+  const b = Buffer.from(actual, "utf8");
+  if (a.length !== b.length) return false;
+  return timingSafeEqual(a, b);
 }
 
 export interface ResumeOptions extends RunOptions {
@@ -227,7 +245,7 @@ export class WorkflowEngine {
     if (run.status !== "AWAITING_HUMAN") {
       throw new Error(`Run "${runId}" is not awaiting human approval (status=${run.status})`);
     }
-    if (run.resumeToken !== resumeToken) {
+    if (!safeTokenEquals(run.resumeToken, resumeToken)) {
       throw new Error(`Invalid resume token for run "${runId}"`);
     }
 
@@ -762,6 +780,7 @@ export class WorkflowEngine {
           ledger: ledgerView,
           options: {
             ...pub.options,
+            gateMatched: gateEval.results.length > 0 && gateEval.verdict === "ALLOW",
             ...(opts.repoPath ? { localRepoPath: opts.repoPath } : {}),
             casPaths: Object.fromEntries(
               Object.entries(artifactMap).map(([k, ref]) => [k, this.cas.resolveLocalPath(ref)]),
@@ -854,9 +873,26 @@ export class WorkflowEngine {
     if (!sandboxCfg) {
       throw new Error(`Sandbox "${step.sandbox}" not found in config.sandboxes`);
     }
+    if (sandboxCfg.egressAllowlist && sandboxCfg.egressAllowlist.length > 0) {
+      throw new Error(
+        `Sandbox "${step.sandbox}" defines egressAllowlist, which is not enforced by current drivers. Use egress: deny-all or remove egressAllowlist.`,
+      );
+    }
     const sandboxDriver = this.plugins.sandboxes.get(sandboxCfg.driver);
     if (!sandboxDriver) {
       throw new Error(`No SandboxDriver registered for driver "${sandboxCfg.driver}"`);
+    }
+
+    const caps = sandboxDriver.handshake.capabilities;
+    const isIsolatedSandbox =
+      caps.includes("sandbox.docker-isolated") ||
+      caps.includes("sandbox.hardened-container") ||
+      caps.includes("sandbox.microvm");
+
+    if (!isIsolatedSandbox && opts.requireIsolatedRuntime && !opts.allowUnsafeLocal) {
+      throw new Error(
+        `Sandbox "${step.sandbox}" uses unisolated driver "${sandboxCfg.driver}", which runs untrusted code directly on the host. Use driver: docker for isolated execution, or pass --unsafe-local to explicitly opt in to untrusted local execution (SLSA L0).`,
+      );
     }
 
     const stepInputs = this.resolveStepInputs(step.inputs, artifactMap);
@@ -1073,6 +1109,17 @@ export class WorkflowEngine {
       });
       this.store.recordAttestation(agentAtt);
 
+      // Derive SLSA Build Level strictly from verified runtime isolation — never from YAML config alone.
+      // local host = L0 (untrusted); isolated container/VM with allowlist = L1;
+      // isolated container/VM with deny-all = L2 (L3 requires an isolated signer/KMS off the build host).
+      const slsaBuildLevel = !isIsolatedSandbox
+        ? 0
+        : sandboxCfg.egress === "deny-all"
+          ? opts.isolatedSigner
+            ? 3
+            : 2
+          : 1;
+
       const slsaAtt = this.ledger.signSlsaProvenance(runId, step.id, uniqueOutputRefs, {
         buildDefinition: {
           buildType: "https://factory.oss/workflow-step/v1",
@@ -1090,7 +1137,7 @@ export class WorkflowEngine {
         runDetails: {
           builder: {
             id: `open-factory-control-plane/${this.ledger.keyId}`,
-            slsaBuildLevel: sandboxCfg.egress === "deny-all" ? 3 : 2,
+            slsaBuildLevel,
           },
           metadata: {
             invocationId: execId,
@@ -1102,16 +1149,22 @@ export class WorkflowEngine {
       this.store.recordAttestation(slsaAtt);
 
       if (vulnSummary) {
-        const vulnAtt = this.ledger.signVulnSummary(runId, step.id, uniqueOutputRefs, {
+        // Worker-produced scan files are untrusted claims, NEVER control-plane facts.
+        // Sign under worker-claim/v1 so security gates do not confuse them with control-plane vuln-summary/v1.
+        const claimAtt = this.ledger.signWorkerClaim(
           runId,
-          stepId: step.id,
-          scanner: vulnSummary.scanner ?? step.worker,
-          criticalVulns: vulnSummary.criticalVulns,
-          highVulns: vulnSummary.highVulns ?? 0,
-          mediumVulns: vulnSummary.mediumVulns ?? 0,
-          lowVulns: vulnSummary.lowVulns ?? 0,
-        });
-        this.store.recordAttestation(vulnAtt);
+          step.id,
+          uniqueOutputRefs,
+          "vuln-summary",
+          {
+            scanner: vulnSummary.scanner ?? step.worker,
+            criticalVulns: vulnSummary.criticalVulns,
+            highVulns: vulnSummary.highVulns ?? 0,
+            mediumVulns: vulnSummary.mediumVulns ?? 0,
+            lowVulns: vulnSummary.lowVulns ?? 0,
+          },
+        );
+        this.store.recordAttestation(claimAtt);
       }
 
       opts.onEvent?.({
@@ -1175,6 +1228,7 @@ export class WorkflowEngine {
         artifactPaths,
         timeoutMs,
         signal,
+        allowHostExecution: opts.allowUnsafeLocal ?? !opts.requireIsolatedRuntime,
       });
 
       const outputs: Record<string, ArtifactRef> = {};
@@ -1210,6 +1264,7 @@ export class WorkflowEngine {
         iteration,
         passed: evalResult.passed,
         passRate: evalResult.passRate,
+        isolated: evalResult.isolated,
         metrics: evalResult.metrics,
       });
       this.store.recordAttestation(evalAtt);
@@ -1251,7 +1306,7 @@ export class WorkflowEngine {
     // 1. Prefer a registered HumanChannel SPI plugin if present
     const channel = this.plugins.channels?.get(effectiveTarget);
     if (channel) {
-      const token = `approve_${randomUUID().slice(0, 12)}`;
+      const token = generateResumeToken("approve");
       const seenDigests = new Set<string>();
       const previews: HumanArtifactPreview[] = [];
       for (const ref of Object.values(stepInputs)) {
@@ -1320,7 +1375,7 @@ export class WorkflowEngine {
     });
 
     if (result.outcome === "AWAITING_HUMAN") {
-      const token = result.resumeToken ?? `resume_${randomUUID().slice(0, 12)}`;
+      const token = result.resumeToken ?? generateResumeToken("resume");
       this.store.recordStepExecution({
         id: execId,
         runId,

@@ -26,7 +26,8 @@ describe("GithubCommentHumanChannel (v0.8 bidirectional gh CLI channel)", () => 
     assert.ok(md.includes("/revise <feedback>"));
 
     const marker = extractApprovalMarker(md);
-    assert.deepEqual(marker, { runId: "run_abc123", resumeToken: "approve_tok_1", stepId: "clarify" });
+    assert.deepEqual(marker, { runId: "run_abc123", stepId: "clarify" });
+    assert.equal(md.includes("approve_tok_1"), false);
 
     assert.equal(parseGithubApprovalReply(md), undefined); // ignores bot's own prompt
     assert.deepEqual(parseGithubApprovalReply("/approve Use PKCE"), {

@@ -1,4 +1,6 @@
 {
   "command": ["node", "--test", ".holdout-tests/pricing.holdout.test.mjs"],
-  "copyTo": ".holdout-tests"
+  "copyTo": ".holdout-tests",
+  "expectedTests": 4,
+  "feedbackMode": "count"
 }
