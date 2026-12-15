@@ -39,8 +39,10 @@ import {
   compileToCanonicalIR,
   generateLockfile,
   loadFactoryFile,
+  loadGatesFromDir,
   loadPluginManifest,
   loadTaskFile,
+  mergeGates,
   pullOciPack,
   pullOciPlugin,
   pushOciPack,
@@ -158,12 +160,16 @@ function createDefaultPlugins(
   });
   const manualApprover = new ManualApprovalWorkerDriver();
   const slackApprover = new SlackApprovalWorkerDriver();
+  const dockerDriver = new DockerSandboxDriver();
+  const firecrackerDriver = new FirecrackerSandboxDriver();
   return {
     sandboxes: new Map<string, SandboxDriver>([
-      ["docker", new DockerSandboxDriver()],
+      ["docker", dockerDriver],
       ["local", new LocalProcessSandboxDriver(workspaceRoot)],
-      ["firecracker", new FirecrackerSandboxDriver()],
+      ["firecracker", firecrackerDriver],
     ]),
+    // Only built-in Control-Plane-verified sandbox runtimes are trusted for SLSA L1/L2 (closes N6)
+    trustedIsolatedDrivers: new Set<SandboxDriver>([dockerDriver, firecrackerDriver]),
     workers: new Map<string, WorkerDriver>([
       ["manual-approval", manualApprover],
       ["slack-approval", slackApprover],
@@ -181,6 +187,35 @@ function createDefaultPlugins(
       ["notify", new NotifyPublisherDriver({ publicationsDir: path.join(stateDir, "publications") })],
     ]),
   };
+}
+
+/**
+ * Loads org-controlled Policy Gates from outside the untrusted repo (`--org-gates` or `FACTORY_ORG_GATES`).
+ * Supports either a local org directory or an `oci://` / `oci+http://` OCI Factory Pack (with optional Cosign verification).
+ */
+async function loadOrgGates(
+  orgGatesRef: string | undefined,
+  stateDir: string,
+  authToken?: string,
+  flags: Record<string, string | boolean> = {},
+): Promise<import("@open-factory/spec").GateManifest[]> {
+  if (!orgGatesRef) return [];
+  if (orgGatesRef.startsWith("oci://") || orgGatesRef.startsWith("oci+http://")) {
+    const factoryPath = await resolveOciOrLocalFactoryPath(
+      orgGatesRef,
+      process.cwd(),
+      stateDir,
+      authToken,
+      flags,
+    );
+    return loadGatesFromDir(path.join(path.dirname(factoryPath), "gates"));
+  }
+  const absDir = path.resolve(process.cwd(), orgGatesRef);
+  const loaded = await loadGatesFromDir(absDir);
+  if (loaded.length === 0) {
+    throw new Error(`--org-gates "${orgGatesRef}" yielded 0 policy gate files`);
+  }
+  return loaded;
 }
 
 async function resolveOciOrLocalFactoryPath(
@@ -569,12 +604,17 @@ export async function runCli(argv: string[]): Promise<number> {
     const repoPath = resolveRepoArg(flags.repo);
     const gatesDir =
       typeof flags.gates === "string" ? path.resolve(process.cwd(), flags.gates) : undefined;
+    const orgGatesRef =
+      typeof flags["org-gates"] === "string" ? flags["org-gates"] : process.env.FACTORY_ORG_GATES;
 
-    const { factory, gates } = await resolveFactoryWithInheritance(factoryPath, {
+    const { factory, gates: repoGates } = await resolveFactoryWithInheritance(factoryPath, {
       gatesDir,
       cacheDir: path.join(stateDir, "packs"),
       authToken,
     });
+    const orgGates = await loadOrgGates(orgGatesRef, stateDir, authToken, flags);
+    const gates = mergeGates(orgGates, repoGates);
+    const requireGates = Boolean(flags["require-gates"] || process.env.FACTORY_REQUIRE_GATES === "1");
     const lockPath = path.join(baseDir, "factory.lock");
     const lock = existsSync(lockPath)
       ? await readLockfile(lockPath)
@@ -625,6 +665,7 @@ export async function runCli(argv: string[]): Promise<number> {
       otlpEndpoint,
       allowUnsafeLocal,
       requireIsolatedRuntime: true,
+      requireGates,
     });
 
     console.log(`\n◆ Open Factory Control Plane Server running at ${srv.url}`);
@@ -656,12 +697,17 @@ export async function runCli(argv: string[]): Promise<number> {
     const repoPath = resolveRepoArg(flags.repo);
     const gatesDir =
       typeof flags.gates === "string" ? path.resolve(process.cwd(), flags.gates) : undefined;
+    const orgGatesRef =
+      typeof flags["org-gates"] === "string" ? flags["org-gates"] : process.env.FACTORY_ORG_GATES;
 
-    const { factory, gates } = await resolveFactoryWithInheritance(factoryPath, {
+    const { factory, gates: repoGates } = await resolveFactoryWithInheritance(factoryPath, {
       gatesDir,
       cacheDir: path.join(stateDir, "packs"),
       authToken,
     });
+    const orgGates = await loadOrgGates(orgGatesRef, stateDir, authToken, flags);
+    const gates = mergeGates(orgGates, repoGates);
+    const requireGates = Boolean(flags["require-gates"] || process.env.FACTORY_REQUIRE_GATES === "1");
     const lockPath = path.join(baseDir, "factory.lock");
     const lock = existsSync(lockPath)
       ? await readLockfile(lockPath)
@@ -703,6 +749,7 @@ export async function runCli(argv: string[]): Promise<number> {
       enableProxy: Boolean(flags.proxy),
       allowUnsafeLocal,
       requireIsolatedRuntime: true,
+      requireGates,
       port,
       preventSleep: Boolean(flags["prevent-sleep"]),
     });
@@ -977,12 +1024,17 @@ export async function runCli(argv: string[]): Promise<number> {
     }
     const gatesDir =
       typeof flags.gates === "string" ? path.resolve(process.cwd(), flags.gates) : undefined;
+    const orgGatesRef =
+      typeof flags["org-gates"] === "string" ? flags["org-gates"] : process.env.FACTORY_ORG_GATES;
 
-    const { factory, gates } = await resolveFactoryWithInheritance(factoryPath, {
+    const { factory, gates: repoGates } = await resolveFactoryWithInheritance(factoryPath, {
       gatesDir,
       cacheDir: path.join(stateDir, "packs"),
       authToken,
     });
+    const orgGates = await loadOrgGates(orgGatesRef, stateDir, authToken, flags);
+    const gates = mergeGates(orgGates, repoGates);
+    const requireGates = Boolean(flags["require-gates"] || process.env.FACTORY_REQUIRE_GATES === "1");
 
     const lockPath =
       typeof flags.lock === "string"
@@ -1043,10 +1095,12 @@ export async function runCli(argv: string[]): Promise<number> {
       const summary = await engine.run(ir, task, {
         onEvent: printEvent,
         repoPath,
+        repoId: typeof flags["gh-repo"] === "string" ? flags["gh-repo"] : undefined,
         enableProxy,
         channelOverride,
         allowUnsafeLocal,
         requireIsolatedRuntime: true,
+        requireGates,
       });
       const meteredByProxy = enableProxy || Boolean(ir.factory.config.workflow.budget?.enforceProxyMetering);
       console.log(`\nRun ${summary.run.id}: ${summary.run.status}`);

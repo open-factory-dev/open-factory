@@ -2,6 +2,7 @@ import { execFile, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { createServer, request as httpRequest, type Server } from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -492,6 +493,53 @@ function formatClaudeError(res: { exitCode: number; stdout: string; stderr: stri
   return `claude CLI failed (exit ${res.exitCode}): ${combined}`;
 }
 
+/**
+ * Starts a local `127.0.0.1` HTTP server that forwards every request over a mounted
+ * Unix Domain Socket (`FACTORY_PROXY_UDS`) to the host Control-Plane LLM Proxy.
+ * Allows coding agents inside `--network=none` Docker containers to call LLMs
+ * with zero direct internet access and zero raw API keys in the container.
+ */
+async function startLocalUdsBridge(
+  socketPath: string,
+): Promise<{ baseUrl: string; stop: () => Promise<void> }> {
+  const srv: Server = createServer((req, res) => {
+    const upstream = httpRequest(
+      {
+        socketPath,
+        path: req.url ?? "/",
+        method: req.method ?? "POST",
+        headers: req.headers,
+      },
+      (upRes) => {
+        res.writeHead(upRes.statusCode ?? 502, upRes.headers);
+        upRes.pipe(res);
+      },
+    );
+    upstream.on("error", (err) => {
+      if (!res.headersSent) {
+        res.writeHead(502, { "content-type": "application/json" });
+      }
+      res.end(JSON.stringify({ error: `UDS proxy bridge error: ${err.message}` }));
+    });
+    req.pipe(upstream);
+  });
+
+  const port = await new Promise<number>((resolve, reject) => {
+    srv.once("error", reject);
+    srv.listen(0, "127.0.0.1", () => {
+      const addr = srv.address();
+      resolve(addr && typeof addr === "object" ? addr.port : 0);
+    });
+  });
+
+  return {
+    baseUrl: `http://127.0.0.1:${port}`,
+    stop: async () => {
+      await new Promise<void>((resolve) => srv.close(() => resolve()));
+    },
+  };
+}
+
 export async function runCodingAgentWorker(params: {
   inputDir: string;
   outputDir: string;
@@ -642,6 +690,7 @@ export async function runCodingAgentWorker(params: {
 
   const tmpRoot = await mkdtemp(path.join(os.tmpdir(), "open-factory-agent-ws-"));
   const repoDir = path.join(tmpRoot, "repo");
+  let udsBridge: { baseUrl: string; stop: () => Promise<void> } | undefined;
 
   try {
     if (hasRepo) {
@@ -653,8 +702,18 @@ export async function runCodingAgentWorker(params: {
     let parsedMetrics: Partial<AgentRunMetrics> & { resultText?: string } = {};
     let rawTextOutput = "";
 
+    const proxyUdsEnv: Record<string, string> = {};
+    const udsSock = process.env.FACTORY_PROXY_UDS;
+    if (udsSock && existsSync(udsSock)) {
+      udsBridge = await startLocalUdsBridge(udsSock);
+      proxyUdsEnv["ANTHROPIC_BASE_URL"] = `${udsBridge.baseUrl}/anthropic`;
+      proxyUdsEnv["OPENAI_BASE_URL"] = `${udsBridge.baseUrl}/openai/v1`;
+      proxyUdsEnv["GEMINI_API_BASE"] = `${udsBridge.baseUrl}/gemini`;
+    }
+
     const workerEnv: Record<string, string> = {
       ...(process.env as Record<string, string>),
+      ...proxyUdsEnv,
       FACTORY_MODE: mode,
       FACTORY_PROMPT: prompt,
       FACTORY_ITERATION: String(iteration),
@@ -846,6 +905,7 @@ export async function runCodingAgentWorker(params: {
 
     return { outputPath, tracePath, metrics };
   } finally {
+    if (udsBridge) await udsBridge.stop().catch(() => undefined);
     await rm(tmpRoot, { recursive: true, force: true }).catch(() => undefined);
   }
 }

@@ -110,6 +110,7 @@ describe("v0.6 HumanChannel SPI, channelOverride, and repoRef persistence across
       const paused = await engine.run(ir, task, {
         repoPath: tmpDir,
         channelOverride: "custom-channel",
+        allowUnsafeLocal: true,
       });
       assert.equal(paused.run.status, "AWAITING_HUMAN");
       assert.ok(paused.run.resumeToken);

@@ -104,7 +104,7 @@ describe("Human Checkpoint Revise Loopback (onReject.loopTo + --revise)", () => 
 
     try {
       // 1. Initial run -> pauses at clarify (attempt #1)
-      const first = await engine.run(ir, makeTask());
+      const first = await engine.run(ir, makeTask(), { allowUnsafeLocal: true });
       assert.equal(first.run.status, "AWAITING_HUMAN");
       assert.equal(first.run.resumeToken, "rev_tok_1");
       assert.deepEqual(observedFeedbacks, [""]);
@@ -113,6 +113,7 @@ describe("Human Checkpoint Revise Loopback (onReject.loopTo + --revise)", () => 
       const revised = await engine.resume(first.run.id, "rev_tok_1", false, {
         revise: true,
         feedback: "Add OAuth2 PKCE and rate limiting",
+        allowUnsafeLocal: true,
       });
       assert.equal(revised.run.status, "AWAITING_HUMAN");
       assert.equal(revised.run.resumeToken, "rev_tok_2");
@@ -122,6 +123,7 @@ describe("Human Checkpoint Revise Loopback (onReject.loopTo + --revise)", () => 
       // 3. Human approves v2 -> SUCCEEDED
       const done = await engine.resume(first.run.id, "rev_tok_2", true, {
         responsePayload: { approvedBy: "lead" },
+        allowUnsafeLocal: true,
       });
       assert.equal(done.run.status, "SUCCEEDED");
     } finally {
@@ -227,7 +229,7 @@ describe("Composable Sub-Factory Node (kind: factory)", () => {
     };
 
     try {
-      const summary = await engine.run(parentIr, makeTask());
+      const summary = await engine.run(parentIr, makeTask(), { allowUnsafeLocal: true });
       assert.equal(summary.run.status, "SUCCEEDED");
       assert.equal(parentSawChildSpec, "# Child Spec Output\n");
       assert.ok(summary.artifacts["spec-stage.spec"]);

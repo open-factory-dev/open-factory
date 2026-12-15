@@ -53,6 +53,9 @@ export const EvalSummaryPredicateSchema = z.object({
   passed: z.boolean(),
   passRate: z.number().min(0).max(1),
   isolated: z.boolean().optional(),
+  verificationModel: z
+    .enum(["blackbox-isolated", "blackbox-local", "whitebox-isolated", "whitebox-local"])
+    .optional(),
   metrics: z.record(z.number()).default({}),
 });
 export type EvalSummaryPredicate = z.infer<typeof EvalSummaryPredicateSchema>;
@@ -124,6 +127,8 @@ export interface LedgerSummaryView {
     eval?: {
       passed: boolean;
       passRate: number;
+      isolated?: boolean;
+      verificationModel?: "blackbox-isolated" | "blackbox-local" | "whitebox-isolated" | "whitebox-local";
       metrics: Record<string, number>;
     };
     sbom?: {

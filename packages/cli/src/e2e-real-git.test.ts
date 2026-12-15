@@ -28,7 +28,7 @@ const feedback = process.env.FACTORY_FEEDBACK || "";
 if (iter >= 2 && (feedback.includes("47.5") || feedback.includes("50.97") || feedback.includes("RangeError"))) {
   throw new Error("Hidden holdout details leaked into FACTORY_FEEDBACK: " + feedback);
 }
-const fixRangeError = iter >= 2 && feedback.includes("1 of 4 hidden holdout check(s) failed");
+const fixRangeError = iter >= 2 && feedback.includes("2 of 5 hidden holdout check(s) failed");
 
 const code = fixRangeError
   ? \`export function calculateOrderTotal(items, couponPercent = 0) {
@@ -86,6 +86,7 @@ console.log(JSON.stringify({ model: "test-harness-v1", toolCalls: 2, costUsd: 0.
   try {
     const summary = await engine.run(ir, task, {
       repoPath: path.join(exampleDir, "sample-app"),
+      allowUnsafeLocal: true,
     });
 
     assert.equal(summary.run.status, "SUCCEEDED");
@@ -105,7 +106,7 @@ console.log(JSON.stringify({ model: "test-harness-v1", toolCalls: 2, costUsd: 0.
 
     assert.match(prMd, /## Candidate Patch Diff \(Unverified\)/);
     assert.match(prMd, /SLSA Build Level:\*\* L0 \(untrusted local host\)/);
-    assert.match(prMd, /Holdout Verification:\*\* PASSED \(pass rate: 100\.0%\)/);
+    assert.match(prMd, /Holdout Verification:\*\* PASSED \(pass rate: 100\.0%, model: blackbox-local\)/);
     assert.match(prPatch, /diff --git a\/pricing\.mjs b\/pricing\.mjs/);
     assert.match(prPatch, /\+  if \(couponPercent < 0 \|\| couponPercent > 100\)/);
   } finally {

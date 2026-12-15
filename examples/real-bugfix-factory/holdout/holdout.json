@@ -1,6 +1,36 @@
 {
-  "command": ["node", "--test", ".holdout-tests/pricing.holdout.test.mjs"],
-  "copyTo": ".holdout-tests",
-  "expectedTests": 4,
-  "feedbackMode": "count"
+  "mode": "blackbox-scenarios",
+  "runner": "node-esm",
+  "module": "./pricing.mjs",
+  "export": "calculateOrderTotal",
+  "expectedTests": 5,
+  "feedbackMode": "count",
+  "sandboxImage": "node:22-alpine",
+  "scenarios": [
+    {
+      "name": "multiplies each item price by quantity",
+      "args": [[{ "price": 12.5, "quantity": 3 }, { "price": 5, "quantity": 2 }]],
+      "expect": 47.5
+    },
+    {
+      "name": "applies couponPercent and rounds to 2 decimal places",
+      "args": [[{ "price": 19.99, "quantity": 3 }], 15],
+      "expect": 50.97
+    },
+    {
+      "name": "throws RangeError when couponPercent is negative",
+      "args": [[{ "price": 10, "quantity": 1 }], -5],
+      "expectThrows": "RangeError"
+    },
+    {
+      "name": "throws RangeError when couponPercent exceeds 100",
+      "args": [[{ "price": 10, "quantity": 1 }], 150],
+      "expectThrows": "RangeError"
+    },
+    {
+      "name": "returns 0 for an empty cart",
+      "args": [[], 20],
+      "expect": 0
+    }
+  ]
 }

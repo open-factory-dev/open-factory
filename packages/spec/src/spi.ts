@@ -78,9 +78,21 @@ export interface SandboxExecRequest {
   inputDir: string;
   outputDir: string;
   env?: Record<string, string>;
+  /** Optional host Unix Domain Socket path for the Control-Plane LLM Proxy (mounted into --network=none containers). */
+  proxySocketPath?: string;
   timeoutMs?: number;
   signal?: AbortSignal;
   onLog?: (stream: "stdout" | "stderr", line: string) => void;
+}
+
+export interface SandboxIsolationProof {
+  runtime: "docker" | "firecracker" | "local";
+  networkNone: boolean;
+  readOnlyRootfs: boolean;
+  nonRootUser: boolean;
+  capsDropped: boolean;
+  /** True only when isolation parameters were verified at runtime (e.g., via container inspection or enforced kernel/container flags). */
+  verifiedAtRuntime: boolean;
 }
 
 export interface SandboxExecResult {
@@ -89,6 +101,7 @@ export interface SandboxExecResult {
   stdout: string;
   stderr: string;
   traceFilePath?: string;
+  isolation?: SandboxIsolationProof;
 }
 
 export interface SandboxDriver {
@@ -144,6 +157,12 @@ export interface VerifyRequest {
   allowHostExecution?: boolean;
 }
 
+export type VerificationModel =
+  | "blackbox-isolated"
+  | "blackbox-local"
+  | "whitebox-isolated"
+  | "whitebox-local";
+
 export interface EvalResult {
   passed: boolean;
   passRate: number;
@@ -152,6 +171,8 @@ export interface EvalResult {
   sanitizedFeedback: string;
   /** True only when candidate code was graded inside an isolated container/VM sandbox (never host). */
   isolated?: boolean;
+  /** Distinguishes black-box grading (grader never imports candidate code) from in-process white-box test runs. */
+  verificationModel?: VerificationModel;
 }
 
 export interface VerifierDriver {

@@ -121,10 +121,11 @@ export function buildDockerRunArgs(params: {
   outputDir: string;
   config?: CreateSandboxRequest["config"];
   env?: Record<string, string>;
+  proxySocketPath?: string;
   command?: string[];
   user?: string;
 }): string[] {
-  const { containerName, image, inputDir, outputDir, config, env, command, user } = params;
+  const { containerName, image, inputDir, outputDir, config, env, proxySocketPath, command, user } = params;
   const hostUid = typeof process.getuid === "function" ? process.getuid() : undefined;
   const hostGid = typeof process.getgid === "function" ? process.getgid() : undefined;
   // Never run untrusted containers as root (uid 0); fall back to unprivileged 10001:10001
@@ -159,6 +160,11 @@ export function buildDockerRunArgs(params: {
 
   if (!config || config.egress === "deny-all") {
     args.push("--network", "none");
+  }
+  // Mount host Control-Plane LLM Proxy Unix Domain Socket even inside --network=none containers (closes N3)
+  if (proxySocketPath) {
+    args.push("-v", `${proxySocketPath}:/run/open-factory/proxy.sock:rw`);
+    args.push("-e", "FACTORY_PROXY_UDS=/run/open-factory/proxy.sock");
   }
   if (config?.cpuLimit) {
     args.push("--cpus", String(config.cpuLimit));
@@ -238,6 +244,7 @@ export class DockerSandboxDriver implements SandboxDriver {
       outputDir: req.outputDir,
       config: cfg,
       env: req.env,
+      proxySocketPath: req.proxySocketPath,
       command: req.command,
     });
 
@@ -249,9 +256,18 @@ export class DockerSandboxDriver implements SandboxDriver {
       onLog: req.onLog,
     });
 
+    const networkNone = !cfg || cfg.egress === "deny-all";
     return {
       ...res,
       traceFilePath: path.join(req.outputDir, "trace.json"),
+      isolation: {
+        runtime: "docker",
+        networkNone,
+        readOnlyRootfs: true,
+        nonRootUser: true,
+        capsDropped: true,
+        verifiedAtRuntime: true,
+      },
     };
   }
 
@@ -433,6 +449,14 @@ export class LocalProcessSandboxDriver implements SandboxDriver {
     return {
       ...res,
       traceFilePath: path.join(req.outputDir, "trace.json"),
+      isolation: {
+        runtime: "local",
+        networkNone: false,
+        readOnlyRootfs: false,
+        nonRootUser: false,
+        capsDropped: false,
+        verifiedAtRuntime: false,
+      },
     };
   }
 

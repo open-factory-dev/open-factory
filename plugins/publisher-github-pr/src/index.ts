@@ -85,7 +85,7 @@ export function renderSignedAuditMarkdown(req: PublishRequest, patchDiff?: strin
     `- **SLSA Build Level:** ${slsaLabel}`,
     `- **Verified Control-Plane Attestations:** ${req.ledger.verifiedSignerCount}/${req.ledger.attestations.length}`,
     evalSummary
-      ? `- **Holdout Verification:** ${evalSummary.passed ? "PASSED" : "FAILED"} (pass rate: ${(evalSummary.passRate * 100).toFixed(1)}%)`
+      ? `- **Holdout Verification:** ${evalSummary.passed ? "PASSED" : "FAILED"} (pass rate: ${(evalSummary.passRate * 100).toFixed(1)}%${evalSummary.verificationModel ? `, model: ${evalSummary.verificationModel}` : ""})`
       : `- **Holdout Verification:** n/a`,
     sbomSummary
       ? `- **SBOM Vulnerabilities:** ${sbomSummary.criticalVulns} critical, ${sbomSummary.highVulns} high`

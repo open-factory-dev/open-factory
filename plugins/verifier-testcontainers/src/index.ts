@@ -4,11 +4,13 @@ import { existsSync } from "node:fs";
 import { chmod, cp, mkdir, readFile, rm, stat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { promisify } from "node:util";
 import {
   SPI_VERSION,
   type EvalResult,
   type ProvisionVerifierRequest,
+  type VerificationModel,
   type VerifierDriver,
   type VerifierHandle,
   type VerifyRequest,
@@ -19,8 +21,40 @@ const MAX_FEEDBACK_CHARS = 800;
 
 export type HoldoutFeedbackMode = "none" | "count" | "names";
 
+export interface BlackboxScenario {
+  name: string;
+  /** Arguments passed to the exported function for `runner: "node-esm"`. */
+  args?: unknown[];
+  /** Raw stdin payload for `runner: "command"`. */
+  stdin?: string;
+  /** Expected JSON return value (checked strictly by Control Plane Grader outside candidate process/container). */
+  expect?: unknown;
+  /** Expected error class name (e.g. `"RangeError"`) when candidate throws. */
+  expectThrows?: string;
+  /** Expected trimmed stdout string for `runner: "command"`. */
+  expectStdout?: string;
+  /** Expected process exit code for `runner: "command"` (defaults to 0). */
+  expectExitCode?: number;
+}
+
 export interface HoldoutSuiteManifest {
-  command: string[];
+  /**
+   * Grading mode:
+   * - `"blackbox-scenarios"` (recommended): Control Plane Grader never imports candidate code,
+   *   never copies holdout files into the candidate container, and never mounts a writable results dir.
+   *   Each scenario runs in a fresh isolated container/process over a narrow stdin/stdout JSON boundary.
+   * - `"whitebox-command"`: Legacy in-process test runner (`command: [...]`).
+   */
+  mode?: "blackbox-scenarios" | "whitebox-command";
+  /** Runner for `mode: "blackbox-scenarios"` (`"node-esm"` or `"command"`). */
+  runner?: "node-esm" | "command";
+  /** Relative path to candidate ESM module (for `runner: "node-esm"`). */
+  module?: string;
+  /** Exported function name to invoke (for `runner: "node-esm"`). */
+  export?: string;
+  /** Hidden black-box scenarios evaluated strictly in the Control Plane Grader. */
+  scenarios?: BlackboxScenario[];
+  command?: string[];
   setupCommand?: string[];
   copyTo?: string;
   includeFiles?: string[];
@@ -196,19 +230,20 @@ export function sanitizeHoldoutFeedback(raw: string, holdoutPath: string): strin
  * - `--read-only` rootfs + small `/tmp` tmpfs
  * - Explicit non-root `--user 10001:10001` (never uid 0)
  * - Candidate workspace mounted read-only (`/workspace:ro`)
- * - Separate writable results mount (`/results:rw`) for structured JUnit XML only
+ * - ZERO writable host mounts (no `/results` mount that candidate code could discover via `/proc` and forge!)
  */
 export function buildVerifierDockerArgs(params: {
   containerName: string;
   image: string;
   repoDir: string;
-  resultsDir: string;
   command: string[];
+  stdin?: boolean;
   user?: string;
 }): string[] {
   return [
     "run",
     "--rm",
+    ...(params.stdin ? ["-i"] : []),
     "--name",
     params.containerName,
     "--network",
@@ -219,13 +254,11 @@ export function buildVerifierDockerArgs(params: {
     "no-new-privileges",
     "--read-only",
     "--tmpfs",
-    "/tmp:rw,nosuid,size=128m",
+    "/tmp:rw,nosuid,size=64m",
     "--user",
     params.user ?? "10001:10001",
     "-v",
     `${params.repoDir}:/workspace:ro`,
-    "-v",
-    `${params.resultsDir}:/results:rw`,
     "-w",
     "/workspace",
     "-e",
@@ -240,6 +273,7 @@ function execHoldout(params: {
   args: string[];
   cwd: string;
   env: Record<string, string>;
+  stdinText?: string;
   timeoutMs?: number;
   signal?: AbortSignal;
 }): Promise<{ exitCode: number; stdout: string; stderr: string }> {
@@ -247,8 +281,13 @@ function execHoldout(params: {
     const child = spawn(params.cmd, params.args, {
       cwd: params.cwd,
       env: params.env,
-      stdio: ["ignore", "pipe", "pipe"],
+      stdio: [params.stdinText !== undefined ? "pipe" : "ignore", "pipe", "pipe"],
     });
+
+    if (params.stdinText !== undefined && child.stdin) {
+      child.stdin.on("error", () => undefined);
+      child.stdin.end(params.stdinText, "utf8");
+    }
 
     let stdout = "";
     let stderr = "";
@@ -264,10 +303,10 @@ function execHoldout(params: {
       timer = setTimeout(killChild, params.timeoutMs);
     }
 
-    child.stdout.on("data", (d: Buffer) => {
+    child.stdout?.on("data", (d: Buffer) => {
       stdout += d.toString("utf8");
     });
-    child.stderr.on("data", (d: Buffer) => {
+    child.stderr?.on("data", (d: Buffer) => {
       stderr += d.toString("utf8");
     });
     child.on("error", (err) => {
@@ -328,7 +367,8 @@ export class TestcontainersVerifierDriver implements VerifierDriver {
   private readonly defaultDockerImage?: string;
 
   constructor(opts: VerifierDriverOptions = {}) {
-    this.requireDocker = opts.requireDocker ?? false;
+    // Safe-by-default library behavior (N5): require isolated Docker container grading unless explicitly opted out
+    this.requireDocker = opts.requireDocker ?? true;
     this.defaultDockerImage = opts.defaultDockerImage;
   }
 
@@ -463,8 +503,13 @@ export class TestcontainersVerifierDriver implements VerifierDriver {
       throw new Error(`Holdout directory "${holdoutDir}" is missing holdout.json`);
     }
     const manifest = JSON.parse(await readFile(manifestPath, "utf8")) as HoldoutSuiteManifest;
-    if (!manifest.command || manifest.command.length === 0) {
-      throw new Error(`Holdout manifest "${manifestPath}" must specify a non-empty command array`);
+    const isBlackbox =
+      manifest.mode === "blackbox-scenarios" ||
+      (Array.isArray(manifest.scenarios) && manifest.scenarios.length > 0);
+    if (!isBlackbox && (!manifest.command || manifest.command.length === 0)) {
+      throw new Error(
+        `Holdout manifest "${manifestPath}" must specify either scenarios (blackbox-scenarios) or a non-empty command array`,
+      );
     }
 
     const feedbackMode: HoldoutFeedbackMode = manifest.feedbackMode ?? "count";
@@ -475,9 +520,6 @@ export class TestcontainersVerifierDriver implements VerifierDriver {
     }
 
     const verifyRepoDir = path.join(req.handle.workDir, "repo");
-    const resultsDir = path.join(req.handle.workDir, ".of-results");
-    await mkdir(resultsDir, { recursive: true });
-    await chmod(resultsDir, 0o777).catch(() => undefined);
     await execFileAsync("git", ["clone", repoBundlePath, verifyRepoDir]);
 
     if (patchPath) {
@@ -492,6 +534,7 @@ export class TestcontainersVerifierDriver implements VerifierDriver {
             passed: false,
             passRate: 0,
             isolated: false,
+            verificationModel: isBlackbox ? "blackbox-local" : "whitebox-local",
             metrics: { patchApplied: 0, testsTotal: 0, testsPassed: 0, testsFailed: 0 },
             sanitizedFeedback: "Candidate changes.patch failed to apply cleanly onto base repository.",
           };
@@ -499,7 +542,7 @@ export class TestcontainersVerifierDriver implements VerifierDriver {
       }
     }
 
-    // Optional dependency setup command (runs before copying hidden holdouts)
+    // Optional dependency setup command (runs before grading)
     if (manifest.setupCommand && manifest.setupCommand.length > 0) {
       const [setupCmd, ...setupArgs] = manifest.setupCommand;
       const setupRes = await execHoldout({
@@ -518,12 +561,21 @@ export class TestcontainersVerifierDriver implements VerifierDriver {
           passed: false,
           passRate: 0,
           isolated: false,
+          verificationModel: isBlackbox ? "blackbox-local" : "whitebox-local",
           metrics: { setupExitCode: setupRes.exitCode, testsTotal: 0, testsPassed: 0, testsFailed: 0 },
           sanitizedFeedback: `Verifier setupCommand failed with exit code ${setupRes.exitCode}.`,
         };
       }
     }
 
+    // ── Mode 1A: Black-Box Scenario Grading (closes N1 & N2) ─────────────────────
+    // Control Plane Grader NEVER imports candidate code, NEVER copies holdout files
+    // into the candidate container, and mounts ZERO writable host directories.
+    if (isBlackbox) {
+      return this.verifyBlackboxScenarios(req, manifest, verifyRepoDir, feedbackMode);
+    }
+
+    // ── Mode 1B: Legacy White-Box Command Runner ─────────────────────────────────
     // Copy unseen holdout tests into the isolated checkout (never exposed to coding Sandbox)
     const targetSubdir = path.join(verifyRepoDir, manifest.copyTo ?? ".holdout-tests");
     await mkdir(targetSubdir, { recursive: true });
@@ -532,7 +584,7 @@ export class TestcontainersVerifierDriver implements VerifierDriver {
       filter: (src) => path.basename(src) !== "holdout.json",
     });
 
-    const [baseCmd, ...baseArgs] = manifest.command;
+    const [baseCmd, ...baseArgs] = manifest.command!;
     const useDocker =
       !req.allowHostExecution &&
       (this.requireDocker || Boolean(req.sandboxImage) || Boolean(manifest.sandboxImage));
@@ -548,21 +600,15 @@ export class TestcontainersVerifierDriver implements VerifierDriver {
       );
     }
 
-    // Inject structured JUnit XML output on a randomized nonce filename for `node --test`
-    // so neither `process.exit(0)` nor stdout spoofing can forge passing test counts.
-    const junitFileName = `junit-${randomUUID().slice(0, 12)}.xml`;
-    const hostJunitPath = path.join(resultsDir, junitFileName);
-    const containerJunitPath = `/results/${junitFileName}`;
+    // Stream JUnit XML directly to stdout (NO /results mount and NO report path in /proc/self/cmdline!)
     const isNodeBinary = /^node(\.exe)?$/i.test(path.basename(baseCmd!));
-    const isNodeTest = isNodeBinary && baseArgs.includes("--test") && !baseArgs.some((a) => a.startsWith("--test-reporter"));
+    const isNodeTest =
+      isNodeBinary &&
+      baseArgs.includes("--test") &&
+      !baseArgs.some((a) => a.startsWith("--test-reporter"));
 
     const effectiveCommand = isNodeTest
-      ? [
-          baseCmd!,
-          "--test-reporter=junit",
-          `--test-reporter-destination=${useDocker ? containerJunitPath : hostJunitPath}`,
-          ...baseArgs,
-        ]
+      ? [baseCmd!, "--test-reporter=junit", ...baseArgs]
       : [baseCmd!, ...baseArgs];
 
     let res: { exitCode: number; stdout: string; stderr: string };
@@ -571,7 +617,6 @@ export class TestcontainersVerifierDriver implements VerifierDriver {
         containerName: `of-ver-${req.handle.id.replace(/[^a-zA-Z0-9_.-]/g, "-")}`,
         image: dockerImage,
         repoDir: verifyRepoDir,
-        resultsDir,
         command: effectiveCommand,
       });
       res = await execHoldout({
@@ -596,18 +641,10 @@ export class TestcontainersVerifierDriver implements VerifierDriver {
       });
     }
 
-    // Parse structured results strictly (fail closed if 0 tests executed or results missing!)
-    let results: ParsedTestResults;
-    if (isNodeTest) {
-      if (existsSync(hostJunitPath)) {
-        const xml = await readFile(hostJunitPath, "utf8");
-        results = parseJunitXml(xml);
-      } else {
-        results = { total: 0, passed: 0, failed: 0, failedNames: [], source: "none" };
-      }
-    } else {
-      results = parseRunnerOutput(`${res.stdout}\n${res.stderr}`);
-    }
+    // Parse structured results strictly in Control Plane (fail closed if 0 tests executed)
+    const results: ParsedTestResults = isNodeTest
+      ? parseJunitXml(res.stdout)
+      : parseRunnerOutput(`${res.stdout}\n${res.stderr}`);
 
     const expectedTests = manifest.expectedTests;
     const countMatches =
@@ -620,6 +657,7 @@ export class TestcontainersVerifierDriver implements VerifierDriver {
       results.passed === results.total;
     const denominator = expectedTests ?? results.total;
     const passRate = denominator > 0 ? results.passed / denominator : 0;
+    const verificationModel: VerificationModel = useDocker ? "whitebox-isolated" : "whitebox-local";
 
     const metrics: Record<string, number> = {
       exitCode: res.exitCode,
@@ -627,6 +665,7 @@ export class TestcontainersVerifierDriver implements VerifierDriver {
       testsPassed: results.passed,
       testsFailed: results.failed,
       isolatedSandbox: useDocker ? 1 : 0,
+      blackboxGrader: 0,
       ...(expectedTests !== undefined ? { expectedTests } : {}),
     };
 
@@ -643,11 +682,237 @@ export class TestcontainersVerifierDriver implements VerifierDriver {
       passRate,
       metrics,
       isolated: useDocker,
+      verificationModel,
       reportOutputs: [
         {
           name: "eval-report.json",
           content: Buffer.from(
-            JSON.stringify({ passed, passRate, isolated: useDocker, metrics }, null, 2),
+            JSON.stringify(
+              { passed, passRate, isolated: useDocker, verificationModel, metrics },
+              null,
+              2,
+            ),
+            "utf8",
+          ),
+          mediaType: "application/json",
+        },
+      ],
+      sanitizedFeedback,
+    };
+  }
+
+  /**
+   * Black-Box Scenario Grader (closes N1 & N2):
+   * - Runs each hidden scenario in a fresh, isolated candidate process/container.
+   * - Candidate NEVER sees holdout files, expected answers, test names, or any writable results mount.
+   * - Control Plane Grader parses pure JSON stdout and checks assertions in its own untouched OS process.
+   */
+  private async verifyBlackboxScenarios(
+    req: VerifyRequest,
+    manifest: HoldoutSuiteManifest,
+    verifyRepoDir: string,
+    feedbackMode: HoldoutFeedbackMode,
+  ): Promise<EvalResult> {
+    const scenarios = manifest.scenarios ?? [];
+    if (scenarios.length === 0) {
+      throw new Error("Black-box holdout manifest must contain at least one scenario");
+    }
+
+    const runner = manifest.runner ?? (manifest.module ? "node-esm" : "command");
+    const useDocker =
+      !req.allowHostExecution &&
+      (this.requireDocker || Boolean(req.sandboxImage) || Boolean(manifest.sandboxImage));
+    const baseCmd = runner === "node-esm" ? "node" : (manifest.command?.[0] ?? "node");
+    const dockerImage =
+      req.sandboxImage ??
+      manifest.sandboxImage ??
+      this.defaultDockerImage ??
+      defaultSandboxImageForCommand(baseCmd);
+
+    if (useDocker && !dockerImage) {
+      throw new Error(
+        `Docker black-box verification requires sandboxImage in holdout.json (or pass --unsafe-local for untrusted local dev)`,
+      );
+    }
+
+    // Inline zero-assertion candidate invoker for runner: "node-esm".
+    // Reads ONLY raw `{ args }` JSON on stdin; writes ONLY `{ ok, value | errorName }` JSON to stdout.
+    // All assertions execute outside this process/container in the Control Plane Grader.
+    const nodeInvokerCode = [
+      'import { readFileSync } from "node:fs";',
+      'import { pathToFileURL } from "node:url";',
+      'import path from "node:path";',
+      'const modPath = process.argv[1];',
+      'const exportName = process.argv[2];',
+      'const rawIn = readFileSync(0, "utf8");',
+      'const { args } = JSON.parse(rawIn);',
+      'const origWrite = process.stdout.write.bind(process.stdout);',
+      'const mod = await import(pathToFileURL(path.resolve(process.cwd(), modPath)).href);',
+      'const fn = exportName === "default" ? mod.default : mod[exportName];',
+      'if (typeof fn !== "function") {',
+      '  origWrite(JSON.stringify({ __of_bb: true, ok: false, errorName: "MissingExport" }) + "\\n");',
+      '  process.exit(0);',
+      '}',
+      'try {',
+      '  const value = await fn(...(Array.isArray(args) ? args : []));',
+      '  origWrite(JSON.stringify({ __of_bb: true, ok: true, value }) + "\\n");',
+      '} catch (err) {',
+      '  const name = err && typeof err === "object" && "name" in err ? String(err.name) : "Error";',
+      '  origWrite(JSON.stringify({ __of_bb: true, ok: false, errorName: name }) + "\\n");',
+      '}',
+    ].join("\n");
+
+    let passedCount = 0;
+    const failedNames: string[] = [];
+
+    for (let i = 0; i < scenarios.length; i++) {
+      const sc = scenarios[i]!;
+      const stdinText =
+        runner === "node-esm"
+          ? JSON.stringify({ args: sc.args ?? [] })
+          : (sc.stdin ?? "");
+
+      const candidateCmd =
+        runner === "node-esm"
+          ? [
+              useDocker ? "node" : process.execPath,
+              "--input-type=module",
+              "-e",
+              nodeInvokerCode,
+              manifest.module ?? "./index.mjs",
+              manifest.export ?? "default",
+            ]
+          : (manifest.command ?? []);
+
+      let res: { exitCode: number; stdout: string; stderr: string };
+      if (useDocker && dockerImage) {
+        const dockerArgs = buildVerifierDockerArgs({
+          containerName: `of-bb-${req.handle.id.replace(/[^a-zA-Z0-9_.-]/g, "-")}-${i}`,
+          image: dockerImage,
+          repoDir: verifyRepoDir,
+          command: candidateCmd,
+          stdin: true,
+        });
+        res = await execHoldout({
+          cmd: "docker",
+          args: dockerArgs,
+          cwd: req.handle.workDir,
+          env: { PATH: process.env.PATH ?? "" },
+          stdinText,
+          timeoutMs: req.timeoutMs,
+          signal: req.signal,
+        });
+      } else {
+        res = await execHoldout({
+          cmd: candidateCmd[0]!,
+          args: candidateCmd.slice(1),
+          cwd: verifyRepoDir,
+          env: {
+            PATH: process.env.PATH ?? "",
+            HOME: req.handle.workDir,
+          },
+          stdinText,
+          timeoutMs: req.timeoutMs,
+          signal: req.signal,
+        });
+      }
+
+      let scenarioPassed = false;
+      if (runner === "node-esm") {
+        // Parse strictly the last valid black-box envelope line emitted on stdout
+        const lines = res.stdout.trim().split(/\r?\n/).filter(Boolean);
+        let envelope: { __of_bb?: boolean; ok?: boolean; value?: unknown; errorName?: string } | undefined;
+        for (let l = lines.length - 1; l >= 0; l--) {
+          try {
+            const parsed = JSON.parse(lines[l]!) as Record<string, unknown>;
+            if (parsed && parsed.__of_bb === true) {
+              envelope = parsed as { __of_bb: boolean; ok?: boolean; value?: unknown; errorName?: string };
+              break;
+            }
+          } catch {
+            // ignore noise
+          }
+        }
+
+        if (res.exitCode === 0 && envelope) {
+          if (sc.expectThrows !== undefined) {
+            scenarioPassed = envelope.ok === false && envelope.errorName === sc.expectThrows;
+          } else {
+            scenarioPassed =
+              envelope.ok === true && isDeepStrictEqual(envelope.value, sc.expect);
+          }
+        }
+      } else {
+        const expectedExit = sc.expectExitCode ?? 0;
+        if (res.exitCode === expectedExit) {
+          if (sc.expect !== undefined) {
+            try {
+              const parsed = JSON.parse(res.stdout.trim());
+              scenarioPassed = isDeepStrictEqual(parsed, sc.expect);
+            } catch {
+              scenarioPassed = false;
+            }
+          } else if (sc.expectStdout !== undefined) {
+            scenarioPassed = res.stdout.trim() === sc.expectStdout.trim();
+          } else {
+            scenarioPassed = true;
+          }
+        }
+      }
+
+      if (scenarioPassed) {
+        passedCount += 1;
+      } else {
+        failedNames.push(sc.name);
+      }
+    }
+
+    const total = scenarios.length;
+    const failed = total - passedCount;
+    const expectedTests = manifest.expectedTests ?? total;
+    const passed = total === expectedTests && failed === 0 && passedCount === total;
+    const passRate = expectedTests > 0 ? passedCount / expectedTests : 0;
+    const verificationModel: VerificationModel = useDocker ? "blackbox-isolated" : "blackbox-local";
+
+    const results: ParsedTestResults = {
+      total,
+      passed: passedCount,
+      failed,
+      failedNames,
+      source: "junit",
+    };
+
+    const metrics: Record<string, number> = {
+      testsTotal: total,
+      testsPassed: passedCount,
+      testsFailed: failed,
+      expectedTests,
+      isolatedSandbox: useDocker ? 1 : 0,
+      blackboxGrader: 1,
+    };
+
+    const sanitizedFeedback = formatHoldoutFeedback({
+      mode: feedbackMode,
+      passed,
+      results,
+      expectedTests,
+    });
+
+    return {
+      passed,
+      passRate,
+      metrics,
+      isolated: useDocker,
+      verificationModel,
+      reportOutputs: [
+        {
+          name: "eval-report.json",
+          content: Buffer.from(
+            JSON.stringify(
+              { passed, passRate, isolated: useDocker, verificationModel, metrics },
+              null,
+              2,
+            ),
             "utf8",
           ),
           mediaType: "application/json",

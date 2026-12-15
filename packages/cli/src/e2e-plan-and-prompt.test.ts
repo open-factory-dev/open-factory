@@ -169,7 +169,7 @@ config:
       path.join(stateDir, "publications", `${paused.id}-github-pr.md`),
       "utf8",
     );
-    assert.match(md, /Holdout Verification:\*\* PASSED \(pass rate: 100\.0%\)/);
+    assert.match(md, /Holdout Verification:\*\* PASSED \(pass rate: 100\.0%, model: whitebox-local\)/);
     assert.match(md, /## Candidate Patch Diff \(Unverified\)/);
   } finally {
     if (prevAgent === undefined) delete process.env.FACTORY_AGENT;

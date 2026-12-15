@@ -1,5 +1,8 @@
 import { randomBytes } from "node:crypto";
-import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import { chmod, mkdir, rm } from "node:fs/promises";
+import { createServer, request as httpRequest, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import os from "node:os";
+import path from "node:path";
 
 export interface ModelPricing {
   inputPerMillionUsd: number;
@@ -160,6 +163,8 @@ export class LlmCredentialProxy {
   private readonly onBudgetExceeded?: (stats: ProxyUsageStats) => void;
 
   private server?: Server;
+  private udsServer?: Server;
+  private udsPath?: string;
   private port = 0;
   private stats: ProxyUsageStats = {
     requestCount: 0,
@@ -196,10 +201,26 @@ export class LlmCredentialProxy {
     return `http://127.0.0.1:${this.port}`;
   }
 
+  /** Host Unix Domain Socket path mountable into `--network=none` Docker containers. */
+  getSocketPath(): string | undefined {
+    return this.udsPath;
+  }
+
   /**
    * Environment variables passed into a Sandbox: zero real secrets, all LLM traffic routed here.
+   * For `--network=none` Docker containers, sets `FACTORY_PROXY_UDS=/run/open-factory/proxy.sock`
+   * so the in-container loopback bridge forwards LLM traffic to the host proxy with zero direct egress.
    */
-  getSandboxEnv(): Record<string, string> {
+  getSandboxEnv(opts: { containerUds?: boolean } = {}): Record<string, string> {
+    if (opts.containerUds) {
+      return {
+        FACTORY_PROXY_ACTIVE: "1",
+        FACTORY_PROXY_UDS: "/run/open-factory/proxy.sock",
+        ANTHROPIC_API_KEY: this.sessionToken,
+        OPENAI_API_KEY: this.sessionToken,
+        GEMINI_API_KEY: this.sessionToken,
+      };
+    }
     const base = this.getBaseUrl();
     return {
       FACTORY_PROXY_ACTIVE: "1",
@@ -227,10 +248,41 @@ export class LlmCredentialProxy {
         resolve();
       });
     });
+
+    // Also expose a Unix Domain Socket listener so `--network=none` Docker sandboxes
+    // can reach the Control-Plane LLM proxy without any TCP/internet access (closes N3).
+    if (process.platform !== "win32") {
+      try {
+        const sockDir = path.join(os.tmpdir(), "open-factory-proxy");
+        await mkdir(sockDir, { recursive: true });
+        const sockPath = path.join(sockDir, `p-${randomBytes(8).toString("hex")}.sock`);
+        const uds = createServer((req, res) => {
+          void this.handleRequest(req, res);
+        });
+        await new Promise<void>((resolve, reject) => {
+          uds.once("error", reject);
+          uds.listen(sockPath, () => resolve());
+        });
+        await chmod(sockPath, 0o666).catch(() => undefined);
+        this.udsServer = uds;
+        this.udsPath = sockPath;
+      } catch {
+        // Best-effort UDS listener (e.g. if tmpfs disallows sockets in restricted sandboxes)
+      }
+    }
+
     return this.getBaseUrl();
   }
 
   async stop(): Promise<void> {
+    if (this.udsServer) {
+      const uds = this.udsServer;
+      const sock = this.udsPath;
+      this.udsServer = undefined;
+      this.udsPath = undefined;
+      await new Promise<void>((resolve) => uds.close(() => resolve()));
+      if (sock) await rm(sock, { force: true }).catch(() => undefined);
+    }
     if (!this.server) return;
     const srv = this.server;
     this.server = undefined;
@@ -425,4 +477,51 @@ export class LlmCredentialProxy {
       );
     }
   }
+}
+
+/**
+ * Lightweight local `127.0.0.1` HTTP server that forwards requests over a Unix Domain Socket
+ * to the host Control-Plane `LlmCredentialProxy`. Used inside `--network=none` containers.
+ */
+export async function startUdsLoopbackBridge(
+  socketPath: string,
+  port = 0,
+): Promise<{ baseUrl: string; port: number; stop: () => Promise<void> }> {
+  const srv: Server = createServer((req, res) => {
+    const upstream = httpRequest(
+      {
+        socketPath,
+        path: req.url ?? "/",
+        method: req.method ?? "POST",
+        headers: req.headers,
+      },
+      (upRes) => {
+        res.writeHead(upRes.statusCode ?? 502, upRes.headers);
+        upRes.pipe(res);
+      },
+    );
+    upstream.on("error", (err) => {
+      if (!res.headersSent) {
+        res.writeHead(502, { "content-type": "application/json" });
+      }
+      res.end(JSON.stringify({ error: `UDS proxy bridge error: ${err.message}` }));
+    });
+    req.pipe(upstream);
+  });
+
+  const listeningPort = await new Promise<number>((resolve, reject) => {
+    srv.once("error", reject);
+    srv.listen(port, "127.0.0.1", () => {
+      const addr = srv.address();
+      resolve(addr && typeof addr === "object" ? addr.port : port);
+    });
+  });
+
+  return {
+    baseUrl: `http://127.0.0.1:${listeningPort}`,
+    port: listeningPort,
+    stop: async () => {
+      await new Promise<void>((resolve) => srv.close(() => resolve()));
+    },
+  };
 }

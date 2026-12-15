@@ -336,6 +336,7 @@ describe("factory watch Trigger Daemon", () => {
       ir,
       engine,
       port: 0,
+      allowUnsafeLocal: true,
       onLog: () => {},
     });
 
@@ -853,6 +854,7 @@ config:
       engine,
       port: 0,
       apiToken: "secret-team-token",
+      allowUnsafeLocal: true,
       onLog: () => {},
     });
 

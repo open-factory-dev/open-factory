@@ -93,16 +93,23 @@ export function gateMatchesTarget(
   factoryLabels: Record<string, string>,
   publisherName: string,
   explicitRequiredGates: string[],
+  repoId?: string,
 ): boolean {
   if (explicitRequiredGates.includes(gate.metadata.name)) {
     return true;
   }
 
-  const { matchLabels, matchPublisher } = gate.spec.selector;
-  const hasSelector = Boolean(matchLabels && Object.keys(matchLabels).length > 0) || Boolean(matchPublisher);
+  const { matchLabels, matchPublisher, matchRepo } = gate.spec.selector;
+  const hasSelector =
+    Boolean(matchLabels && Object.keys(matchLabels).length > 0) ||
+    Boolean(matchPublisher) ||
+    Boolean(matchRepo);
   if (!hasSelector) return false;
 
   if (matchPublisher && matchPublisher !== publisherName) {
+    return false;
+  }
+  if (matchRepo && matchRepo !== repoId) {
     return false;
   }
   if (matchLabels) {
@@ -133,6 +140,8 @@ export class GateBroker {
     requiredGateNames: string[];
     factoryLabels: Record<string, string>;
     publisherName: string;
+    repoId?: string;
+    requireAtLeastOneGate?: boolean;
     ledger: LedgerSummaryView;
   }): Promise<{
     verdict: GateDecision["verdict"];
@@ -144,6 +153,7 @@ export class GateBroker {
         params.factoryLabels,
         params.publisherName,
         params.requiredGateNames,
+        params.repoId,
       ),
     );
 
@@ -206,6 +216,23 @@ export class GateBroker {
         publisherName: params.publisherName,
       });
       results.push({ gateName: gate.metadata.name, decision });
+    }
+
+    // Fail-closed when --require-gates is active and 0 gates are loaded (e.g. repo deleted its gates/ dir)
+    if (params.requireAtLeastOneGate && params.gates.length === 0 && results.length === 0) {
+      results.push({
+        gateName: "policy-coverage",
+        decision: {
+          verdict: "DENY",
+          violations: [
+            {
+              gate: "policy-coverage",
+              ruleId: "policy.no-gates-loaded",
+              message: `Publisher "${params.publisherName}" denied: --require-gates is enabled but 0 policy gates are loaded`,
+            },
+          ],
+        },
+      });
     }
 
     // Fail-closed: if policy gates are loaded, a publisher cannot bypass them by relabeling

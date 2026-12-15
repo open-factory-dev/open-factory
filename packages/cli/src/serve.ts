@@ -21,6 +21,7 @@ export interface TeamServerOptions {
   otlpEndpoint?: string;
   allowUnsafeLocal?: boolean;
   requireIsolatedRuntime?: boolean;
+  requireGates?: boolean;
   onLog?: (msg: string) => void;
 }
 
@@ -232,6 +233,7 @@ export async function startTeamServer(opts: TeamServerOptions): Promise<TeamServ
             enableProxy: body.enableProxy,
             allowUnsafeLocal: opts.allowUnsafeLocal,
             requireIsolatedRuntime: opts.requireIsolatedRuntime,
+            requireGates: opts.requireGates,
             onEvent: (ev) => {
               broadcast(ev);
               log(`[serve | ${ev.runId}] ${ev.message}`);
@@ -294,6 +296,7 @@ export async function startTeamServer(opts: TeamServerOptions): Promise<TeamServ
           responsePayload: body.response ?? body.answer,
           allowUnsafeLocal: opts.allowUnsafeLocal,
           requireIsolatedRuntime: opts.requireIsolatedRuntime,
+          requireGates: opts.requireGates,
           onEvent: (ev) => {
             broadcast(ev);
             log(`[serve | ${ev.runId}] ${ev.message}`);

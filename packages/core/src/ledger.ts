@@ -228,6 +228,8 @@ export class LedgerSigner {
         summaries.eval = {
           passed: pred.passed,
           passRate: pred.passRate,
+          isolated: pred.isolated,
+          verificationModel: pred.verificationModel,
           metrics: pred.metrics ?? {},
         };
       }

@@ -278,7 +278,7 @@ test("WorkflowEngine runs bounded repair loop, gates, publishes, and supports mi
 
   try {
     // 1. Run -> loops implement->grade twice, then pauses at zero-cost AWAITING_HUMAN
-    const paused = await engine.run(ir, task);
+    const paused = await engine.run(ir, task, { allowUnsafeLocal: true });
     assert.equal(paused.run.status, "AWAITING_HUMAN");
     assert.equal(paused.run.resumeToken, "tok_human_123");
     assert.equal(implementRuns, 2);
@@ -286,13 +286,13 @@ test("WorkflowEngine runs bounded repair loop, gates, publishes, and supports mi
     assert.equal(publishedCount, 0);
 
     // 2. Resume after human approval -> evaluates Gate -> publishes PR
-    const completed = await engine.resume(paused.run.id, "tok_human_123", true);
+    const completed = await engine.resume(paused.run.id, "tok_human_123", true, { allowUnsafeLocal: true });
     assert.equal(completed.run.status, "SUCCEEDED");
     assert.equal(completed.gateVerdict, "ALLOW");
     assert.equal(publishedCount, 1);
 
     // 3. Replay starting from `grade` -> reuses cached `implement.patch` (implementRuns stays 2!)
-    const replayed = await engine.replay(completed.run.id, "grade");
+    const replayed = await engine.replay(completed.run.id, "grade", { allowUnsafeLocal: true });
     assert.equal(replayed.run.status, "AWAITING_HUMAN");
     assert.equal(implementRuns, 2, "Replay must NOT re-execute upstream 'implement' step");
     assert.equal(verifyRuns, 3);

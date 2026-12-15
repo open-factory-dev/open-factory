@@ -304,6 +304,7 @@ export interface WatchDaemonOptions {
   enableProxy?: boolean;
   allowUnsafeLocal?: boolean;
   requireIsolatedRuntime?: boolean;
+  requireGates?: boolean;
   port?: number;
   pollIntervalMs?: number;
   preventSleep?: boolean;
@@ -363,6 +364,7 @@ export async function startWatchDaemon(opts: WatchDaemonOptions): Promise<WatchD
         channelOverride: opts.channelOverride,
         allowUnsafeLocal: opts.allowUnsafeLocal,
         requireIsolatedRuntime: opts.requireIsolatedRuntime,
+        requireGates: opts.requireGates,
         onEvent: (ev) => {
           const prefix = ev.stepId ? `[${ev.runId} | ${ev.stepId}]` : `[${ev.runId}]`;
           log(`${prefix} ${ev.message}`);
@@ -456,6 +458,9 @@ export async function startWatchDaemon(opts: WatchDaemonOptions): Promise<WatchD
             {
               enableProxy: opts.enableProxy,
               channelOverride: opts.channelOverride,
+              allowUnsafeLocal: opts.allowUnsafeLocal,
+              requireIsolatedRuntime: opts.requireIsolatedRuntime,
+              requireGates: opts.requireGates,
               responsePayload: body.response ?? body.answer,
               revise: body.revise,
               feedback: body.feedback,

@@ -246,6 +246,8 @@ export type FactoryManifest = z.infer<typeof FactoryManifestSchema>;
 export const GateSelectorSchema = z.object({
   matchLabels: z.record(z.string()).optional(),
   matchPublisher: z.string().optional(),
+  /** Bind gate to an org-controlled repository identifier (e.g. "org/repo") rather than repo-editable labels. */
+  matchRepo: z.string().optional(),
 });
 export type GateSelector = z.infer<typeof GateSelectorSchema>;
 

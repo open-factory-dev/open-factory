@@ -425,7 +425,7 @@ rl.on("line", (line) => {
       };
 
       try {
-        const summary = await engine.run(ir, makeTask());
+        const summary = await engine.run(ir, makeTask(), { allowUnsafeLocal: true });
         assert.equal(summary.run.status, "SUCCEEDED");
         assert.equal(summary.gateVerdict, "ALLOW");
         assert.equal(summary.publications[0]?.publishId, "rpc_pub_42");
@@ -561,7 +561,7 @@ appendFileSync(${JSON.stringify(hookLogPath)}, payload.trim() + "\\n");
 
     try {
       // 1. Run pauses at approve step and fires onAwaitingHuman hook
-      const paused = await engine.run(ir, makeTask("task-qa"));
+      const paused = await engine.run(ir, makeTask("task-qa"), { allowUnsafeLocal: true });
       assert.equal(paused.run.status, "AWAITING_HUMAN");
       assert.equal(paused.run.resumeToken, "tok_answers_1");
       assert.ok(webhookEvents.includes("onAwaitingHuman"));
@@ -569,6 +569,7 @@ appendFileSync(${JSON.stringify(hookLogPath)}, payload.trim() + "\\n");
       // 2. Resume with structured Q&A responsePayload -> persisted in CAS and mounted into implement step
       const resumed = await engine.resume(paused.run.id, "tok_answers_1", true, {
         responsePayload: { oauthProvider: "Okta", requirePkce: true },
+        allowUnsafeLocal: true,
       });
       assert.equal(resumed.run.status, "SUCCEEDED");
       assert.deepEqual(JSON.parse(sawAnswersInImplementStep), {

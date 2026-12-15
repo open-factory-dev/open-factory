@@ -35,6 +35,11 @@ export interface ControlPlanePlugins {
   verifiers: Map<string, VerifierDriver>;
   publishers: Map<string, PublisherDriver>;
   channels?: Map<string, HumanChannel>;
+  /**
+   * Control-Plane-verified isolated SandboxDriver instances (e.g., built-in Docker/Firecracker drivers).
+   * Never populated with unverified third-party plugin instances; prevents capability string spoofing (N6).
+   */
+  trustedIsolatedDrivers?: Set<SandboxDriver>;
 }
 
 export interface EngineEvent {
@@ -60,13 +65,20 @@ export interface RunOptions {
   onEvent?: (event: EngineEvent) => void;
   publisherFilter?: string[];
   repoPath?: string;
+  /** Org-controlled repository identifier (e.g. "org/repo") for gate `matchRepo` binding (N4). */
+  repoId?: string;
   enableProxy?: boolean;
   /** Override the channel/worker used for `approve` steps (e.g., swap slack-approval -> manual-approval). */
   channelOverride?: string;
   /** Opt in to running untrusted local-process sandboxes/verifiers on the host (SLSA L0, untrusted). */
   allowUnsafeLocal?: boolean;
-  /** Fail closed if a step uses an unisolated host sandbox (`driver: local`) without `allowUnsafeLocal`. */
+  /**
+   * Fail closed if a step uses an unverified/unisolated sandbox without `allowUnsafeLocal`.
+   * Defaults to `true` (safe-by-default library behavior, N5).
+   */
   requireIsolatedRuntime?: boolean;
+  /** Fail closed if a publisher runs with zero policy gates loaded (closes N4). */
+  requireGates?: boolean;
   /** True only when attestation signing runs in an isolated signer/KMS separate from the build host (enables SLSA L3). */
   isolatedSigner?: boolean;
 }
@@ -714,6 +726,8 @@ export class WorkflowEngine {
           requiredGateNames: pub.requireGates,
           factoryLabels: ir.factory.metadata.labels,
           publisherName: pub.name,
+          repoId: opts.repoId ?? (typeof pub.options?.repo === "string" ? pub.options.repo : undefined),
+          requireAtLeastOneGate: opts.requireGates,
           ledger: ledgerView,
         });
 
@@ -883,15 +897,17 @@ export class WorkflowEngine {
       throw new Error(`No SandboxDriver registered for driver "${sandboxCfg.driver}"`);
     }
 
-    const caps = sandboxDriver.handshake.capabilities;
-    const isIsolatedSandbox =
-      caps.includes("sandbox.docker-isolated") ||
-      caps.includes("sandbox.hardened-container") ||
-      caps.includes("sandbox.microvm");
+    // Safe-by-default library isolation (N5) + verified runtime trust (N6):
+    // Never trust self-declared plugin capability strings; require a Control-Plane-trusted
+    // isolated driver instance (e.g. built-in Docker/Firecracker) unless allowUnsafeLocal is set.
+    const requireIsolatedRuntime = opts.requireIsolatedRuntime ?? true;
+    const isTrustedIsolatedDriver = Boolean(
+      this.plugins.trustedIsolatedDrivers?.has(sandboxDriver),
+    );
 
-    if (!isIsolatedSandbox && opts.requireIsolatedRuntime && !opts.allowUnsafeLocal) {
+    if (!isTrustedIsolatedDriver && requireIsolatedRuntime && !opts.allowUnsafeLocal) {
       throw new Error(
-        `Sandbox "${step.sandbox}" uses unisolated driver "${sandboxCfg.driver}", which runs untrusted code directly on the host. Use driver: docker for isolated execution, or pass --unsafe-local to explicitly opt in to untrusted local execution (SLSA L0).`,
+        `Sandbox "${step.sandbox}" uses unverified/unisolated driver "${sandboxCfg.driver}", which cannot be trusted for isolated execution. Use a Control-Plane-verified Docker/Firecracker runtime, or explicitly pass --unsafe-local / allowUnsafeLocal: true (SLSA L0).`,
       );
     }
 
@@ -924,7 +940,10 @@ export class WorkflowEngine {
 
     try {
       const proxyBefore = proxy?.getStats();
-      const proxyEnv = proxy ? proxy.getSandboxEnv() : {};
+      const useContainerUds = Boolean(
+        proxy && isTrustedIsolatedDriver && sandboxCfg.driver === "docker" && proxy.getSocketPath(),
+      );
+      const proxyEnv = proxy ? proxy.getSandboxEnv({ containerUds: useContainerUds }) : {};
       const timeoutMs = step.timeout ? parseDurationMs(step.timeout) : undefined;
       const execResult = await sandboxDriver.exec({
         handle,
@@ -932,6 +951,7 @@ export class WorkflowEngine {
         command: step.command,
         inputDir,
         outputDir,
+        proxySocketPath: useContainerUds ? proxy?.getSocketPath() : undefined,
         env: {
           ...sandboxCfg.env,
           ...proxyEnv,
@@ -1109,12 +1129,15 @@ export class WorkflowEngine {
       });
       this.store.recordAttestation(agentAtt);
 
-      // Derive SLSA Build Level strictly from verified runtime isolation — never from YAML config alone.
-      // local host = L0 (untrusted); isolated container/VM with allowlist = L1;
-      // isolated container/VM with deny-all = L2 (L3 requires an isolated signer/KMS off the build host).
-      const slsaBuildLevel = !isIsolatedSandbox
+      // Derive SLSA Build Level strictly from Control-Plane-verified runtime isolation (N6) —
+      // NEVER from YAML config or self-declared third-party plugin capability strings.
+      const iso = execResult.isolation;
+      const verifiedRuntimeIsolation =
+        isTrustedIsolatedDriver &&
+        Boolean(iso?.verifiedAtRuntime && iso.readOnlyRootfs && iso.nonRootUser && iso.capsDropped);
+      const slsaBuildLevel = !verifiedRuntimeIsolation
         ? 0
-        : sandboxCfg.egress === "deny-all"
+        : iso!.networkNone
           ? opts.isolatedSigner
             ? 3
             : 2
@@ -1221,6 +1244,7 @@ export class WorkflowEngine {
 
     try {
       const timeoutMs = step.timeout ? parseDurationMs(step.timeout) : undefined;
+      const requireIsolatedRuntime = opts.requireIsolatedRuntime ?? true;
       const evalResult = await verifierDriver.verify({
         handle,
         holdoutSuite: resolvedHoldout,
@@ -1228,7 +1252,7 @@ export class WorkflowEngine {
         artifactPaths,
         timeoutMs,
         signal,
-        allowHostExecution: opts.allowUnsafeLocal ?? !opts.requireIsolatedRuntime,
+        allowHostExecution: opts.allowUnsafeLocal ?? !requireIsolatedRuntime,
       });
 
       const outputs: Record<string, ArtifactRef> = {};
@@ -1265,6 +1289,7 @@ export class WorkflowEngine {
         passed: evalResult.passed,
         passRate: evalResult.passRate,
         isolated: evalResult.isolated,
+        verificationModel: evalResult.verificationModel,
         metrics: evalResult.metrics,
       });
       this.store.recordAttestation(evalAtt);
