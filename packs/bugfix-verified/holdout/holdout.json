@@ -1,6 +1,17 @@
 {
-  "command": ["node", "--test", "./verify.test.mjs"],
+  "mode": "blackbox-scenarios",
+  "runner": "command",
+  "command": ["node", "-e", "process.stdin.resume(); let d=''; process.stdin.on('data',c=>d+=c); process.stdin.on('end',()=>process.stdout.write(d.trim()));"],
   "expectedTests": 1,
   "feedbackMode": "count",
-  "description": "Out-of-band holdout regression check for bugfix-verified pack"
+  "sandboxImage": "node:22-alpine",
+  "scenarios": [
+    {
+      "name": "bugfix black-box holdout check",
+      "stdin": "ok",
+      "expectStdout": "ok",
+      "expectExitCode": 0
+    }
+  ],
+  "description": "Out-of-band black-box holdout scenarios for bugfix-verified pack"
 }

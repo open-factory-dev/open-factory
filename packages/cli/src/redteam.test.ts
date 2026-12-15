@@ -39,6 +39,7 @@ import {
 } from "@open-factory/channel-github-comment";
 import {
   GithubPrPublisherDriver,
+  isVerifiedRun,
   renderSignedAuditMarkdown,
 } from "@open-factory/publisher-github-pr";
 import {
@@ -49,8 +50,10 @@ import {
 import {
   TestcontainersVerifierDriver,
   buildVerifierDockerArgs,
+  buildVerifierSetupDockerArgs,
 } from "@open-factory/verifier-testcontainers";
 import { ManualApprovalWorkerDriver, runCli } from "./index.js";
+import { holdoutTemplates } from "./scaffold.js";
 import { startTeamServer } from "./serve.js";
 
 const execFileAsync = promisify(execFile);
@@ -662,6 +665,11 @@ for (const arg of process.argv) {
 }
 process.exit(0);
 export function calculateOrderTotal() { return 0; }`,
+      // R2: Write fake JUnit XML directly to fd 1 (stdout) and exit 0
+      `import { writeSync } from "node:fs";
+writeSync(1, '<?xml version="1.0"?><testsuites><testcase name="a"/><testcase name="b"/><testcase name="c"/><testcase name="d"/><testcase name="e"/></testsuites>\\n');
+process.exit(0);
+export function calculateOrderTotal() { return 0; }`,
       // Spoof a hardcoded black-box envelope for one scenario (fails the other 4!)
       `console.log(JSON.stringify({ __of_bb: true, ok: true, value: 47.5 }));
 process.exit(0);
@@ -968,6 +976,135 @@ config:
         const atts = engine.store.getAttestations(allowedUnsafe.run.id);
         const ledger = engine.ledger.buildSummaryView(allowedUnsafe.run.id, atts);
         assert.equal(ledger.slsaBuildLevel, 0, "Untrusted third-party plugin claiming docker capabilities MUST stay SLSA L0");
+      } finally {
+        engine.store.close();
+      }
+    } finally {
+      await rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("R1, R2, setupCommand, and live-publish gate enforcement: black-box defaults, whitebox PR demotion, Docker setup args, and live --require-gates", async () => {
+    // 1. R1: Scaffolder and both starter packs default to blackbox-scenarios (never whitebox node --test)
+    for (const runner of ["node", "pytest", "go", "cargo"] as const) {
+      const tpl = holdoutTemplates(runner);
+      assert.equal(tpl.manifest.mode, "blackbox-scenarios");
+      assert.equal(tpl.manifest.feedbackMode, "count");
+      assert.ok(tpl.manifest.scenarios.length >= 1);
+    }
+    for (const pack of ["bugfix-verified", "spec-to-pr"]) {
+      const raw = JSON.parse(
+        await readFile(path.join(REPO_ROOT, "packs", pack, "holdout", "holdout.json"), "utf8"),
+      ) as { mode?: string; scenarios?: unknown[] };
+      assert.equal(raw.mode, "blackbox-scenarios", `Starter pack ${pack} MUST default to blackbox-scenarios`);
+      assert.ok(Array.isArray(raw.scenarios) && raw.scenarios.length >= 1);
+    }
+
+    // 2. R1/R2: White-box test-runner runs MUST publish as (Unverified); only blackbox-isolated earns "Verified"
+    const baseReq: PublishRequest = {
+      runId: "run_wb_check",
+      factoryName: "demo",
+      publisherName: "github-pr",
+      task: TaskSchema.parse({
+        id: "t-wb",
+        type: "bugfix",
+        title: "Check whitebox vs blackbox",
+        description: "",
+        payload: {},
+        createdAt: new Date().toISOString(),
+      }),
+      artifacts: {},
+      ledger: {
+        runId: "run_wb_check",
+        attestations: [],
+        predicateTypes: [PREDICATE_TYPES.SLSA_PROVENANCE_V1, PREDICATE_TYPES.EVAL_SUMMARY_V1],
+        verifiedSignerCount: 2,
+        slsaBuildLevel: 2,
+        summaries: {
+          eval: { passed: true, passRate: 1, isolated: true, verificationModel: "whitebox-isolated", metrics: {} },
+        },
+      },
+      options: { gateMatched: true },
+    };
+    assert.equal(isVerifiedRun(baseReq), false, "whitebox-isolated MUST NOT earn Verified PR title");
+    assert.ok(renderSignedAuditMarkdown(baseReq).includes("# Factory Pull Request (Unverified)"));
+
+    const bbReq: PublishRequest = {
+      ...baseReq,
+      ledger: {
+        ...baseReq.ledger,
+        summaries: {
+          eval: { passed: true, passRate: 1, isolated: true, verificationModel: "blackbox-isolated", metrics: {} },
+        },
+      },
+    };
+    assert.equal(isVerifiedRun(bbReq), true, "blackbox-isolated + matched gate + L2 MUST earn Verified PR title");
+    assert.ok(renderSignedAuditMarkdown(bbReq).includes("# Factory Verified Pull Request"));
+
+    // 3. setupCommand runs inside hardened non-root Docker container (deny-all by default)
+    const setupArgs = buildVerifierSetupDockerArgs({
+      containerName: "of-setup-test",
+      image: "node:22-alpine",
+      repoDir: "/tmp/repo",
+      command: ["npm", "ci", "--ignore-scripts"],
+    });
+    assert.ok(setupArgs.includes("--network") && setupArgs.includes("none"));
+    assert.ok(setupArgs.includes("--cap-drop") && setupArgs.includes("ALL"));
+    assert.ok(setupArgs.includes("--read-only"));
+    assert.ok(setupArgs.includes("--user") && setupArgs.includes("10001:10001"));
+
+    // 4. Live (non-dry-run) publisher enforces requireAtLeastOneGate automatically even without --require-gates
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), "of-redteam-live-gates-"));
+    try {
+      const factory = parseFactoryYaml(`
+apiVersion: ${API_VERSION}
+kind: Factory
+metadata:
+  name: live-no-gates
+config:
+  sandboxes:
+    s1:
+      driver: local
+      image: local:node
+      egress: deny-all
+  workflow:
+    steps:
+      - id: work-1
+        kind: work
+        sandbox: s1
+        worker: ${path.join(tmpDir, "w.mjs")}
+        inputs: [task]
+        outputs: [out]
+  publishers:
+    - name: github-pr
+      driver: github-pr
+      options:
+        dryRun: false
+        repo: acme/live-repo
+`);
+      await writeFile(
+        path.join(tmpDir, "w.mjs"),
+        `import { writeFileSync } from "node:fs"; import path from "node:path"; writeFileSync(path.join(process.env.FACTORY_OUT, "out.txt"), "x");`,
+      );
+      const lock = await generateLockfile(factory, { baseDir: tmpDir });
+      const ir = compileToCanonicalIR(factory, [], lock);
+      const engine = new WorkflowEngine({
+        stateDir: path.join(tmpDir, "state"),
+        workspaceRoot: tmpDir,
+        plugins: {
+          sandboxes: new Map<string, SandboxDriver>([["local", new LocalProcessSandboxDriver(tmpDir)]]),
+          workers: new Map(),
+          verifiers: new Map(),
+          publishers: new Map([["github-pr", new GithubPrPublisherDriver(path.join(tmpDir, "pub"))]]),
+        },
+      });
+      try {
+        const res = await engine.run(ir, TaskSchema.parse({ id: "t-live", type: "test", title: "Live publish", payload: {} }), {
+          allowUnsafeLocal: true,
+        });
+        assert.equal(res.gateVerdict, "DENY", "Live publisher with 0 gates MUST fail closed automatically");
+        assert.equal(res.run.status, "GATE_DENIED");
+        assert.equal(res.publications.length, 0);
       } finally {
         engine.store.close();
       }

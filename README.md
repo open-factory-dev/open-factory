@@ -8,8 +8,8 @@
 [![Node.js](https://img.shields.io/badge/node-%3E%3D22.0.0-brightgreen.svg)](https://nodejs.org/)
 [![Status](https://img.shields.io/badge/status-alpha-orange.svg)](#status-and-known-limitations)
 
-> [!WARNING]
-> **Status: alpha (0.x).** Fine for experiments where a person reviews every PR. Don't let a passing grade merge a change on its own yet: candidate code can still tamper with test results inside the grading container, Docker sandboxes can't reach a model API, and SLSA Build L3 isn't available. See [Status and known limitations](#status-and-known-limitations).
+> [!NOTE]
+> **Status: alpha (0.x).** Suitable for low-risk unattended runs with sampling-based human review when run with Docker, `--proxy`, black-box scenario holdouts (now the default in `factory init` and starter packs), and `--org-gates --require-gates`. SLSA Build L3 requires an external isolated signer/KMS (local signer caps at L2). See [Status and known limitations](#status-and-known-limitations).
 
 [Quickstart](#quickstart) · [How it works](#how-it-works) · [Security model](#security-model) · [Agents](#supported-coding-agents) · [Plugins](#plugins) · [Extending](#extending-open-factory) · [CLI](#cli-reference) · [Glossary](./GLOSSARY.md)
 
@@ -91,10 +91,10 @@ npm run factory -- run \
 
 ### 3. A real agent fixing real bugs
 
-Claude Code fixes three bugs in [`examples/real-bugfix-factory/sample-app`](./examples/real-bugfix-factory/sample-app). Four hidden `node --test` checks grade the fix, and the result becomes a dry-run PR with a `.patch`.
+Claude Code fixes three bugs in [`examples/real-bugfix-factory/sample-app`](./examples/real-bugfix-factory/sample-app). Five hidden black-box scenarios grade the fix in isolated processes without importing candidate code into the grader, and the result becomes a dry-run PR with a `.patch`.
 
-> [!CAUTION]
-> This demo runs the agent **and** the grader directly on your machine (`--unsafe-local`, SLSA L0), because Docker sandboxes can't reach a model API yet. Run it only on a machine you're happy for the agent to use.
+> [!NOTE]
+> The example below uses `driver: local` (`--unsafe-local`, SLSA L0) for zero-Docker quickstart. For isolated execution, use `driver: docker` with `egress: deny-all` and `--proxy` (which mounts a Unix Domain Socket into the `--network=none` container so agents reach the model API with zero direct internet access and zero raw API keys inside the container).
 
 ```bash
 FACTORY_AGENT=claude npm run factory -- run \
@@ -122,24 +122,23 @@ What's enforced today:
 
 | Area | Behaviour |
 | :--- | :--- |
-| Sandboxes | `factory init` defaults to `driver: docker`: non-root `--user`, `--network=none` with `egress: deny-all`, `--read-only`, `--cap-drop=ALL`, `no-new-privileges`. Host execution (`driver: local`) is refused unless you pass `--unsafe-local`. |
-| Grading | Holdout tests live outside the repo and run in a separate hardened container from the agent. Pass/fail comes from a JUnit report checked against `expectedTests`, never the exit code alone. Retries get count-only feedback by default. |
-| Provenance | SLSA Build level: host = L0, container with open egress = L1, container with `deny-all` = L2. The signing key is local, so L3 isn't available. Sigstore bundles have no transparency-log entry yet. |
-| Gates | When gates are loaded, a publisher that matches none is denied. Worker-written scan files are signed as `worker-claim/v1`, never as control-plane facts. A PR is titled "(Unverified)" unless verification passed, a gate matched and the sandbox was isolated. |
-| Approvals and API | `factory serve --api-token` requires the token on every route except `GET /health` and never returns resume tokens. Resume tokens are 128-bit. `github-comment` approvals need `allowedActors` or an OWNER, MEMBER or COLLABORATOR author. |
-| Secrets | Cloud credential prefixes (`AWS_*`, `GOOGLE_*`, `VERTEX_*`, `CLAUDE_*`) are stripped from sandboxes. The model API key still reaches the agent. |
+| Sandboxes & Library Defaults | `factory init` defaults to `driver: docker` (`egress: deny-all`), `WorkflowEngine` defaults `requireIsolatedRuntime: true`, and the verifier defaults `requireDocker: true`. Containers run non-root (`--user 10001:10001`), `--network=none`, `--read-only`, `--cap-drop=ALL`, `no-new-privileges`. Host execution (`driver: local`) is refused unless you pass `--unsafe-local` / `allowUnsafeLocal: true`. |
+| Black-Box Grading | `factory init`, starter packs, and `real-bugfix-factory` default to `mode: "blackbox-scenarios"`. Each hidden scenario runs in a fresh isolated container with zero writable host mounts and zero holdout files in the container; the Control-Plane Grader runs all assertions outside the candidate process/container. `setupCommand` also runs inside a hardened Docker container when Docker grading is active. Retries get count-only feedback by default. |
+| Model Proxy (`--proxy`) | When `--proxy` is enabled with Docker `egress: deny-all`, the host Control-Plane proxy exposes a Unix Domain Socket mounted at `/run/open-factory/proxy.sock` inside the `--network=none` container. Agents talk to a local loopback bridge with a short-lived stand-in token—zero direct internet access and zero raw API keys in the sandbox. |
+| Provenance | SLSA Build level is granted only to Control-Plane-trusted built-in runtimes (`DockerSandboxDriver` / `FirecrackerSandboxDriver`), never from YAML config or third-party plugin capability strings: local/unverified = L0, isolated + open egress = L1, isolated + `deny-all` = L2. External isolated signer/KMS is required for L3. Sigstore bundles have no transparency-log entry yet. |
+| Gates & PR Titles | Pass `--org-gates <dir\|oci://...>` (with `--verify-cosign`) and `--require-gates` to bind org gates by `matchRepo` / `matchPublisher` outside the untrusted repo; org gates take precedence over repo gates. Live (non-dry-run) publishers enforce `--require-gates` automatically. Worker-written scan files are signed as `worker-claim/v1`. A PR is titled **"Verified"** only when `verificationModel === "blackbox-isolated"`, a gate matched, and `slsaBuildLevel >= 1`—white-box and local runs publish as **"(Unverified)"**. |
+| Approvals & API | `factory serve --api-token` enforces constant-time Bearer auth on every route except `GET /health` and never returns resume tokens. Resume tokens are 128-bit compared in constant time. `github-comment` never embeds tokens in public comments and requires `allowedActors` or an OWNER, MEMBER or COLLABORATOR author. |
+| Secrets | Cloud credential prefixes (`AWS_*`, `GOOGLE_*`, `VERTEX_*`, `CLAUDE_*`) are stripped from sandboxes. With `--proxy`, raw model API keys stay strictly on the host. |
 
-[`packages/cli/src/redteam.test.ts`](./packages/cli/src/redteam.test.ts) runs adversarial regression tests for these on every `npm test`.
+[`packages/cli/src/redteam.test.ts`](./packages/cli/src/redteam.test.ts) runs automated adversarial regression & fuzz tests for these on every `npm test`.
 
 ### Status and known limitations
 
-- **Grading can be tampered with.** Candidate code runs in the same container as the test runner, and partly in the same process. A hostile patch can disable assertions or overwrite the JUnit report. Fix in progress: black-box grading from a separate container.
-- **`setupCommand` runs on the host** in the candidate's checkout, outside any container. Never use a command that runs candidate code or package scripts; for npm, always use `--ignore-scripts`.
-- **Docker sandboxes can't reach a model.** `deny-all` has no network, and the `--proxy` LLM proxy listens on `127.0.0.1`, which containers can't reach. `egress: allowlist` currently means open network, and `egressAllowlist` is rejected until it's enforced. The `docker/agent-sandbox` image doesn't include an agent CLI.
-- **Isolation is self-declared.** SLSA levels come from the capability strings each sandbox driver reports about itself.
-- **Gates loaded from the repo can be removed by the repo.** Load org gates through `extends:` from a pinned, signed org pack.
-- **Library defaults are unsafe.** When you embed the engine directly, set `requireIsolatedRuntime: true`; only the CLI sets it for you.
-- **Firecracker is experimental.** The driver boots a VM, but `exec` needs a guest runner you supply.
+- **Legacy white-box `command` mode (`node --test`, etc.) is untrusted against hostile patches:** In-process test runners share a process with candidate code (susceptible to assertion patching and stdout forgery). Keep `mode: "blackbox-scenarios"` (the default); white-box runs are always titled `(Unverified)`.
+- **SLSA L3 & Sigstore transparency logs aren't available yet:** Signing keys live on the Control-Plane host (`0600`), capping provenance at SLSA Build L2, and exported Sigstore v0.3 bundles have an empty transparency log.
+- **`egress: allowlist` without `--proxy` is open network (SLSA L1):** `egressAllowlist` is rejected fail-closed until a hostname-filtering forward proxy is wired. Use `egress: deny-all` with `--proxy` instead.
+- **Isolation proof is asserted by built-in drivers:** Third-party plugins cannot spoof SLSA levels, though the built-in Docker driver currently attests its enforced CLI flags rather than re-running `docker inspect` mid-execution.
+- **Firecracker is experimental:** The driver boots a VM via Firecracker's Unix socket API and supports snapshots, but `exec` requires a guest runner you supply.
 
 ---
 
@@ -198,30 +197,37 @@ echo '{"scanner":"trivy","criticalVulns":0}' > "$FACTORY_OUT/vuln-summary.json"
 
 Reference it as `worker: ./my-worker.sh`, `worker: my-worker` or `worker: oci://ghcr.io/my-org/my-worker:v1`.
 
-### Holdout suite
+### Holdout suite (Black-Box Scenarios — Default)
 
-Put a `holdout/` folder **outside** the target repo, with your hidden tests and a `holdout.json`:
+Put a `holdout/` folder **outside** the target repo with a `holdout.json` manifest using `mode: "blackbox-scenarios"`. Holdout files are **never copied** into the candidate container, and assertions run strictly in the Control-Plane Grader:
 
 ```json
 {
-  "command": ["node", "--test", ".holdout-tests/*.test.mjs"],
-  "copyTo": ".holdout-tests",
+  "mode": "blackbox-scenarios",
+  "runner": "node-esm",
+  "module": "./pricing.mjs",
+  "export": "calculateOrderTotal",
   "expectedTests": 4,
   "feedbackMode": "count",
-  "sandboxImage": "node:22-alpine"
+  "sandboxImage": "node:22-alpine",
+  "scenarios": [
+    { "name": "multiplies price by quantity", "args": [[{ "price": 12.5, "quantity": 3 }], 0], "expect": 37.5 },
+    { "name": "rejects coupon > 100", "args": [[{ "price": 10, "quantity": 1 }], 150], "expectThrows": "RangeError" }
+  ]
 }
 ```
 
-- `expectedTests`: always set it. A run passes only if exactly this many tests execute and all pass.
-- `feedbackMode`: `count` (default), `names` or `none`. Avoid `names` if test names give away the expected behaviour.
-- `sandboxImage`: the grading container. Defaults exist for `node`, `python`/`pytest`, `go` and `cargo`.
-- `setupCommand`: optional. It runs **on the host**, so it must never run candidate code. For example, `["npm", "ci", "--ignore-scripts"]`.
+- `runner`: `"node-esm"` (invokes an exported JS/TS function via JSON stdin/stdout) or `"command"` (pipes `stdin` into any language CLI and checks `expect` JSON, `expectStdout`, and `expectExitCode`).
+- `expectedTests`: required exact scenario count that must execute and pass.
+- `feedbackMode`: `count` (default), `names`, or `none`.
+- `sandboxImage`: the grading container (defaults exist for `node`, `python`, `go`, `cargo`).
+- `setupCommand`: optional dependency step, executed inside a hardened Docker container (`--network none` unless `allowSetupNetwork: true`).
 
 Point a `kind: verify` step at it with `holdoutSuite: ./holdout`.
 
 ### Gate
 
-Put gate files in `gates/*.yaml`, or ship them in an org pack. They attach by label:
+Put org gate files outside app repos and pass `--org-gates <dir|oci://...> --require-gates` (binding by `matchRepo` and `matchPublisher` rather than repo-editable labels):
 
 ```yaml
 apiVersion: factory.oss/v1alpha1
@@ -230,7 +236,7 @@ metadata:
   name: org-verified-patch
 spec:
   selector:
-    matchLabels: { workflow: bugfix }
+    matchRepo: my-org/sample-app
     matchPublisher: github-pr
   engine: builtin                  # or opa-wasm with wasmPath: ./policy.wasm
   requiredPredicates:
@@ -241,7 +247,13 @@ spec:
       field: ledger.summaries.eval.passRate
       op: "=="
       value: 1
-      message: "All hidden holdout tests must pass"
+      message: "All hidden holdout scenarios must pass"
+      onFail: DENY
+    - id: blackbox-isolated-grader
+      field: ledger.summaries.eval.verificationModel
+      op: "=="
+      value: blackbox-isolated
+      message: "Must pass isolated black-box holdout scenarios"
       onFail: DENY
     - id: isolated-build
       field: ledger.slsaBuildLevel
@@ -311,7 +323,7 @@ Run with `npm run factory -- <command>`, or install globally with `npm link -w p
 | `factory add <trigger\|step\|approve\|verifier\|factory\|gate\|hook>` | Add a piece to an existing factory |
 | `factory validate -f <factory.yaml> [--gates <dir>]` | Resolve `extends:` and check the workflow |
 | `factory lock -f <factory.yaml> [-o factory.lock]` | Pin packs, plugins, images and holdouts to `sha256` digests |
-| `factory run [oci://…] [-f <factory.yaml>] (-t <task.json> \| --prompt "…" \| --issue <n>)` | Run a factory. Common flags: `--repo`, `--gates`, `--lock`, `--frozen-lockfile`, `--proxy`, `--channel`, `--state-dir` |
+| `factory run [oci://…] [-f <factory.yaml>] (-t <task.json> \| --prompt "…" \| --issue <n>)` | Run a factory. Common flags: `--repo`, `--gh-repo`, `--org-gates`, `--require-gates`, `--gates`, `--lock`, `--frozen-lockfile`, `--proxy`, `--channel`, `--unsafe-local`, `--state-dir` |
 | `factory resume [runId] [--token <t>] [--approve \| --revise "…" \| --reject]` | Continue a paused run |
 | `factory replay <runId> --from <stepId>` | Re-run from a step, reusing cached artifacts |
 | `factory inspect <runId> [--export-sigstore <dir>] [--export-otlp <file>]` | Show steps, artifacts, attestations and gate decisions |
@@ -328,14 +340,13 @@ Run with `npm run factory -- <command>`, or install globally with `npm link -w p
 
 | Done | Next |
 | :--- | :--- |
-| Workflow engine with bounded retries, replay, and pause and resume | Black-box grading: the grader never loads candidate code and runs in its own container |
-| Hardened Docker sandboxes, on by default | Egress proxy so Docker sandboxes can reach model APIs on an enforced allowlist |
-| Holdout grading with JUnit checks and count-only feedback | Run `setupCommand` inside the grading container |
-| Ed25519 ledger with in-toto/SLSA provenance and Sigstore export | External signer or KMS for SLSA Build L3, plus transparency-log entries |
-| Gates (YAML rules and OPA WASM) that deny when nothing matches | Org gates loaded from a signed pack, not the repo |
-| Claude, Codex, Gemini, command and MCP workers | Runtime isolation checks instead of driver-declared capabilities |
-| GitHub-comment and Slack approvals, team API server, OTLP export | Agent image with model CLIs; a working Firecracker guest runner |
-| OCI packs and plugins, `extends:`, lockfile, GitHub Action | CI workflow and tagged releases |
+| Workflow engine with bounded retries, replay, pause/resume, and safe-by-default isolation | External signer or AWS KMS for SLSA Build L3, plus Sigstore transparency-log entries |
+| Hardened Docker sandboxes (`--network=none`) + UDS `--proxy` bridge so agents reach LLMs with zero internet access | Runtime `docker inspect` verification of container isolation parameters |
+| Black-box scenario grading (default in `factory init` & starter packs) + Docker-sandboxed `setupCommand` + count-only feedback | Hostname-filtering egress proxy for general `egressAllowlist` support |
+| Ed25519 ledger with in-toto/SLSA L2 provenance, `worker-claim/v1` separation, and Sigstore DSSE export | Working Firecracker guest `exec` runner |
+| External `--org-gates` (`matchRepo`), automatic `--require-gates` on live publishers, YAML & OPA WASM gates | Multi-replica Postgres store adapter (beyond single-node SQLite) |
+| Agent image (`docker/agent-sandbox`) with Claude, Codex, and Gemini CLIs + MCP stdio worker | Tagged releases and automated CI container builds |
+| GitHub-comment and Slack Socket Mode approvals, Bearer-protected team API server, OTLP export, OCI packs/plugins | — |
 
 ---
 

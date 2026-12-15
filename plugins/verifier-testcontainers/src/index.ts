@@ -56,6 +56,8 @@ export interface HoldoutSuiteManifest {
   scenarios?: BlackboxScenario[];
   command?: string[];
   setupCommand?: string[];
+  /** Allow network access ONLY during `setupCommand` (e.g., to install packages). Defaults to `false` (`--network none`). */
+  allowSetupNetwork?: boolean;
   copyTo?: string;
   includeFiles?: string[];
   /**
@@ -259,6 +261,46 @@ export function buildVerifierDockerArgs(params: {
     params.user ?? "10001:10001",
     "-v",
     `${params.repoDir}:/workspace:ro`,
+    "-w",
+    "/workspace",
+    "-e",
+    "HOME=/tmp",
+    params.image,
+    ...params.command,
+  ];
+}
+
+/**
+ * Builds hardened Docker `run` args for `setupCommand` (dependency installation before grading):
+ * - Runs as non-root `--user 10001:10001`, `--cap-drop ALL`, `--security-opt no-new-privileges`, `--read-only` rootfs
+ * - Defaults to `--network none` unless `allowNetwork: true` is explicitly set in `holdout.json`
+ * - Mounts candidate repo checkout at `/workspace:rw` ONLY during setup; grading then remounts `/workspace:ro`
+ */
+export function buildVerifierSetupDockerArgs(params: {
+  containerName: string;
+  image: string;
+  repoDir: string;
+  command: string[];
+  allowNetwork?: boolean;
+  user?: string;
+}): string[] {
+  return [
+    "run",
+    "--rm",
+    "--name",
+    params.containerName,
+    ...(params.allowNetwork ? [] : ["--network", "none"]),
+    "--cap-drop",
+    "ALL",
+    "--security-opt",
+    "no-new-privileges",
+    "--read-only",
+    "--tmpfs",
+    "/tmp:rw,nosuid,size=256m",
+    "--user",
+    params.user ?? "10001:10001",
+    "-v",
+    `${params.repoDir}:/workspace:rw`,
     "-w",
     "/workspace",
     "-e",
@@ -542,26 +584,70 @@ export class TestcontainersVerifierDriver implements VerifierDriver {
       }
     }
 
-    // Optional dependency setup command (runs before grading)
+    // Optional dependency setup command (runs inside hardened Docker container whenever Docker grading is active — never on host unless allowHostExecution!)
     if (manifest.setupCommand && manifest.setupCommand.length > 0) {
       const [setupCmd, ...setupArgs] = manifest.setupCommand;
-      const setupRes = await execHoldout({
-        cmd: setupCmd!,
-        args: setupArgs,
-        cwd: verifyRepoDir,
-        env: {
-          PATH: process.env.PATH ?? "",
-          HOME: req.handle.workDir,
-        },
-        timeoutMs: req.timeoutMs,
-        signal: req.signal,
-      });
+      const setupUseDocker =
+        !req.allowHostExecution &&
+        (this.requireDocker || Boolean(req.sandboxImage) || Boolean(manifest.sandboxImage));
+      const setupDockerImage =
+        req.sandboxImage ??
+        manifest.sandboxImage ??
+        this.defaultDockerImage ??
+        defaultSandboxImageForCommand(setupCmd!) ??
+        defaultSandboxImageForCommand(manifest.command?.[0] ?? "node");
+
+      let setupRes: { exitCode: number; stdout: string; stderr: string };
+      if (setupUseDocker) {
+        if (!setupDockerImage) {
+          throw new Error(
+            `Docker holdout setupCommand requires sandboxImage in holdout.json (or pass --unsafe-local for untrusted local dev)`,
+          );
+        }
+        if (typeof process.getuid === "function" && process.getuid() === 0) {
+          await chmod(verifyRepoDir, 0o777).catch(() => undefined);
+        }
+        const setupDockerArgs = buildVerifierSetupDockerArgs({
+          containerName: `of-setup-${req.handle.id.replace(/[^a-zA-Z0-9_.-]/g, "-")}`,
+          image: setupDockerImage,
+          repoDir: verifyRepoDir,
+          command: [setupCmd!, ...setupArgs],
+          allowNetwork: manifest.allowSetupNetwork === true,
+        });
+        setupRes = await execHoldout({
+          cmd: "docker",
+          args: setupDockerArgs,
+          cwd: req.handle.workDir,
+          env: { PATH: process.env.PATH ?? "" },
+          timeoutMs: req.timeoutMs,
+          signal: req.signal,
+        });
+      } else {
+        setupRes = await execHoldout({
+          cmd: setupCmd!,
+          args: setupArgs,
+          cwd: verifyRepoDir,
+          env: {
+            PATH: process.env.PATH ?? "",
+            HOME: req.handle.workDir,
+          },
+          timeoutMs: req.timeoutMs,
+          signal: req.signal,
+        });
+      }
+
       if (setupRes.exitCode !== 0) {
         return {
           passed: false,
           passRate: 0,
-          isolated: false,
-          verificationModel: isBlackbox ? "blackbox-local" : "whitebox-local",
+          isolated: setupUseDocker,
+          verificationModel: isBlackbox
+            ? setupUseDocker
+              ? "blackbox-isolated"
+              : "blackbox-local"
+            : setupUseDocker
+              ? "whitebox-isolated"
+              : "whitebox-local",
           metrics: { setupExitCode: setupRes.exitCode, testsTotal: 0, testsPassed: 0, testsFailed: 0 },
           sanitizedFeedback: `Verifier setupCommand failed with exit code ${setupRes.exitCode}.`,
         };

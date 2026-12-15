@@ -90,7 +90,7 @@ describe("v0.6 HumanChannel SPI, channelOverride, and repoRef persistence across
               },
             ],
           },
-          publishers: [{ name: "github-pr", driver: "github-pr", requireGates: [], options: {} }],
+          publishers: [{ name: "github-pr", driver: "github-pr", requireGates: [], options: { dryRun: true } }],
         },
       },
     };

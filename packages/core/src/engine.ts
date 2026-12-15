@@ -721,13 +721,14 @@ export class WorkflowEngine {
       let overallVerdict: RunSummary["gateVerdict"] = "ALLOW";
 
       for (const pub of publishers) {
+        const isLivePublish = pub.options?.dryRun !== true;
         const gateEval = await this.gateBroker.evaluateForPublisher({
           gates: ir.gates,
           requiredGateNames: pub.requireGates,
           factoryLabels: ir.factory.metadata.labels,
           publisherName: pub.name,
           repoId: opts.repoId ?? (typeof pub.options?.repo === "string" ? pub.options.repo : undefined),
-          requireAtLeastOneGate: opts.requireGates,
+          requireAtLeastOneGate: opts.requireGates ?? isLivePublish,
           ledger: ledgerView,
         });
 

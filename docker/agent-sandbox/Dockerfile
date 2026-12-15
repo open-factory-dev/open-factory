@@ -1,7 +1,9 @@
-# Official Open Factory Hermetic Coding Agent Sandbox (SLSA L3 compatible)
+# Official Open Factory Hardened Coding Agent Sandbox
+# Produces SLSA Build L2 with local Control-Plane signer (SLSA L3 requires external signer/KMS).
 # Runs cleanly under:
 #   docker run --rm --network=none --cap-drop=ALL --read-only \
 #     --security-opt=no-new-privileges --tmpfs /tmp:rw,nosuid \
+#     -v /host/proxy.sock:/run/open-factory/proxy.sock:rw \
 #     -v /host/in:/factory/in:ro -v /host/out:/factory/out:rw \
 #     ghcr.io/open-factory-dev/agent-sandbox:latest
 FROM node:22-slim AS builder
@@ -19,10 +21,16 @@ RUN apt-get update \
   && apt-get install -y --no-install-recommends git ca-certificates \
   && rm -rf /var/lib/apt/lists/*
 
+# Pre-install supported coding agent CLIs so `--network=none` + `--proxy` UDS bridge works out of the box
+RUN npm install -g --no-audit --no-fund \
+    @anthropic-ai/claude-code \
+    @openai/codex \
+    @google/gemini-cli
+
 # Non-root runtime user with standard /factory/{in,out} mount points
 RUN useradd -m -u 10001 factory \
-  && mkdir -p /factory/in /factory/out /opt/open-factory \
-  && chown -R factory:factory /factory /opt/open-factory
+  && mkdir -p /factory/in /factory/out /run/open-factory /opt/open-factory \
+  && chown -R factory:factory /factory /run/open-factory /opt/open-factory
 
 WORKDIR /opt/open-factory
 COPY --from=builder --chown=factory:factory /build/package.json ./

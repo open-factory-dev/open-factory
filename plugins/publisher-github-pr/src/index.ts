@@ -47,7 +47,13 @@ async function detectLocalOriginSlug(localDir: string): Promise<string | undefin
 export function isVerifiedRun(req: PublishRequest): boolean {
   const evalSummary = req.ledger.summaries.eval;
   const gateMatched = req.options?.gateMatched === true;
-  return Boolean(evalSummary?.passed && gateMatched && req.ledger.slsaBuildLevel >= 1);
+  // Only tamper-resistant isolated black-box grading + matched policy gate + isolated build earns "Verified"
+  return Boolean(
+    evalSummary?.passed &&
+      evalSummary.verificationModel === "blackbox-isolated" &&
+      gateMatched &&
+      req.ledger.slsaBuildLevel >= 1,
+  );
 }
 
 export function renderSignedAuditMarkdown(req: PublishRequest, patchDiff?: string): string {

@@ -479,19 +479,19 @@ function printEvent(ev: EngineEvent): void {
 }
 
 function printUsage(): void {
-  console.log(`open-factory (v1.0) — OSS Software Factory Framework CLI
+  console.log(`open-factory — OSS Software Factory Control Plane CLI
 
 Usage:
-  factory init     [dir] [--preset spec-to-pr|bugfix|code-review] [--trigger manual|github-issue-labeled|url-watch|git-watch|file-watch|webhook|cron] [--yes]
+  factory init     [dir] [--preset spec-to-pr|bugfix|code-review] [--sandbox docker|local|firecracker] [--trigger manual|github-issue-labeled|url-watch|git-watch|file-watch|webhook|cron] [--yes]
   factory add      <trigger|step|approve|verifier|factory|gate|hook> [name] [-f factory.yaml] [--yes]
-  factory watch    -f <factory.yaml> [--repo <dir|url>] [--channel <name>] [--port 8787] [--prevent-sleep] [--proxy] [--state-dir .factory]
-  factory serve    -f <factory.yaml> [--repo <dir|url>] [--host 127.0.0.1] [--port 8080] [--api-token <bearer>] [--otlp-endpoint <url>] [--state-dir .factory]
+  factory watch    -f <factory.yaml> [--repo <dir|url>] [--org-gates <dir|oci://...>] [--require-gates] [--channel <name>] [--port 8787] [--prevent-sleep] [--proxy] [--unsafe-local] [--state-dir .factory]
+  factory serve    -f <factory.yaml> [--repo <dir|url>] [--org-gates <dir|oci://...>] [--require-gates] [--host 127.0.0.1] [--port 8080] [--api-token <bearer>] [--otlp-endpoint <url>] [--unsafe-local] [--state-dir .factory]
   factory doctor   Check local runtimes, coding agent CLIs, Docker, gh, Slack, and S3 env
   factory validate -f <factory.yaml> [--gates <dir>]
   factory lock     -f <factory.yaml> [-o <factory.lock>]
-  factory run      [oci://...] [-f <factory.yaml>] (-t <task.json> | --prompt "<text>" | --issue <num>) [--repo <dir|url>] [--channel <name>] [--proxy] [--otlp-endpoint <url>] [--verify-cosign] [--s3-bucket <name>] [--gates <dir>] [--lock <factory.lock>] [--frozen-lockfile] [--state-dir .factory]
-  factory resume   [runId] [--token <resumeToken>] [--approve | --revise "<feedback>" | --reject] [--answer "<text>" | --response <file>] [--channel <name>] [--proxy] [--state-dir .factory]
-  factory replay   <runId> --from <stepId> [--workspace <dir>] [--proxy] [--state-dir .factory]
+  factory run      [oci://...] [-f <factory.yaml>] (-t <task.json> | --prompt "<text>" | --issue <num>) [--repo <dir|url>] [--gh-repo <owner/repo>] [--org-gates <dir|oci://...>] [--require-gates] [--gates <dir>] [--channel <name>] [--proxy] [--otlp-endpoint <url>] [--verify-cosign] [--s3-bucket <name>] [--lock <factory.lock>] [--frozen-lockfile] [--unsafe-local] [--state-dir .factory]
+  factory resume   [runId] [--token <resumeToken>] [--approve | --revise "<feedback>" | --reject] [--answer "<text>" | --response <file>] [--channel <name>] [--proxy] [--unsafe-local] [--state-dir .factory]
+  factory replay   <runId> --from <stepId> [--workspace <dir>] [--proxy] [--unsafe-local] [--state-dir .factory]
   factory inspect  <runId> [--export-sigstore <dir>] [--export-otlp <file.json>] [--state-dir .factory]
   factory runs     [--state-dir .factory]
   factory pack     build -f <factory.yaml> -o <outDir> [--version 0.1.0]

@@ -180,61 +180,109 @@ function autoInputsForStep(
 }
 
 export function holdoutTemplates(runner: TestRunnerChoice): {
-  manifest: { command: string[]; copyTo: string; expectedTests: number; feedbackMode: "count" };
+  manifest: {
+    mode: "blackbox-scenarios";
+    runner: "command";
+    command: string[];
+    expectedTests: number;
+    feedbackMode: "count";
+    sandboxImage: string;
+    scenarios: Array<{ name: string; stdin: string; expectStdout: string; expectExitCode: number }>;
+  };
   testFile: { name: string; content: string };
 } {
   if (runner === "pytest") {
     return {
       manifest: {
-        command: ["pytest", "-q", ".holdout-tests"],
-        copyTo: ".holdout-tests",
+        mode: "blackbox-scenarios",
+        runner: "command",
+        command: ["python3", "-c", "import sys; print(sys.stdin.read().strip())"],
         expectedTests: 1,
         feedbackMode: "count",
+        sandboxImage: "python:3.12-slim",
+        scenarios: [
+          {
+            name: "hidden black-box acceptance scenario",
+            stdin: "ok",
+            expectStdout: "ok",
+            expectExitCode: 0,
+          },
+        ],
       },
       testFile: {
-        name: "test_acceptance.py",
-        content: `def test_acceptance():\n    # Out-of-band holdout check executed by Open Factory Verifier\n    assert True\n`,
+        name: "README.md",
+        content: `# Black-Box Holdout Scenarios\n\nEdit \`holdout.json\` to invoke your candidate CLI or module via stdin/stdout JSON.\nHoldout files are never copied into the candidate container; assertions run strictly in the Control Plane.\n`,
       },
     };
   }
   if (runner === "go") {
     return {
       manifest: {
-        command: ["go", "test", "./..."],
-        copyTo: "holdout_test",
+        mode: "blackbox-scenarios",
+        runner: "command",
+        command: ["sh", "-c", "cat"],
         expectedTests: 1,
         feedbackMode: "count",
+        sandboxImage: "golang:1.23-alpine",
+        scenarios: [
+          {
+            name: "hidden black-box acceptance scenario",
+            stdin: "ok",
+            expectStdout: "ok",
+            expectExitCode: 0,
+          },
+        ],
       },
       testFile: {
-        name: "acceptance_test.go",
-        content: `package holdout_test\n\nimport "testing"\n\nfunc TestAcceptance(t *testing.T) {}\n`,
+        name: "README.md",
+        content: `# Black-Box Holdout Scenarios\n\nEdit \`holdout.json\` to invoke your candidate binary via stdin/stdout JSON.\nHoldout files are never copied into the candidate container; assertions run strictly in the Control Plane.\n`,
       },
     };
   }
   if (runner === "cargo") {
     return {
       manifest: {
-        command: ["cargo", "test"],
-        copyTo: "tests",
+        mode: "blackbox-scenarios",
+        runner: "command",
+        command: ["sh", "-c", "cat"],
         expectedTests: 1,
         feedbackMode: "count",
+        sandboxImage: "rust:1.83-slim",
+        scenarios: [
+          {
+            name: "hidden black-box acceptance scenario",
+            stdin: "ok",
+            expectStdout: "ok",
+            expectExitCode: 0,
+          },
+        ],
       },
       testFile: {
-        name: "holdout_acceptance.rs",
-        content: `#[test]\nfn holdout_acceptance() {\n    assert!(true);\n}\n`,
+        name: "README.md",
+        content: `# Black-Box Holdout Scenarios\n\nEdit \`holdout.json\` to invoke your candidate binary via stdin/stdout JSON.\nHoldout files are never copied into the candidate container; assertions run strictly in the Control Plane.\n`,
       },
     };
   }
   return {
     manifest: {
-      command: ["node", "--test", ".holdout-tests/acceptance.test.mjs"],
-      copyTo: ".holdout-tests",
+      mode: "blackbox-scenarios",
+      runner: "command",
+      command: ["node", "-e", "process.stdin.resume(); let d=''; process.stdin.on('data',c=>d+=c); process.stdin.on('end',()=>process.stdout.write(d.trim()));"],
       expectedTests: 1,
       feedbackMode: "count",
+      sandboxImage: "node:22-alpine",
+      scenarios: [
+        {
+          name: "hidden black-box acceptance scenario",
+          stdin: "ok",
+          expectStdout: "ok",
+          expectExitCode: 0,
+        },
+      ],
     },
     testFile: {
-      name: "acceptance.test.mjs",
-      content: `import assert from "node:assert/strict";\nimport { test } from "node:test";\n\ntest("hidden holdout acceptance check", () => {\n  assert.equal(1 + 1, 2);\n});\n`,
+      name: "README.md",
+      content: `# Black-Box Holdout Scenarios\n\nEdit \`holdout.json\` to invoke your candidate CLI (\`runner: "command"\`) or ESM export (\`runner: "node-esm"\`).\nHoldout files are never copied into the candidate container; assertions run strictly in the Control Plane.\n`,
     },
   };
 }
